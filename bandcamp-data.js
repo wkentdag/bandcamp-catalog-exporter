@@ -6,10 +6,10 @@ import { requireHostAccess } from "./browser.js";
 /** @typedef {"public" | "private" | "preorder" | "unknown"} Visibility */
 /** @typedef {{ id: string, title: string, type: "album" | "track", url?: string, artistName?: string, releaseDate?: string | null, tracklist?: string[], visibility?: Visibility, issue?: string }} Release */
 /** @typedef {{ name: string, releaseUrl: string, rowIndex: number, total: number, redeemed: number, remaining: number, redeemedUrl?: string | null }} BatchSummary */
-/** @typedef {{ origin: string, balance: number | null, releases: Release[], excludedTracks: number, unsupported: string[], batchCount: number, batches?: BatchSummary[] }} ToolsSnapshot */
+/** @typedef {{ origin: string, balance: number | null, releases: Release[], excludedTracks: number, unsupported: string[], batchCount: number, batches?: BatchSummary[], driverVersion?: number }} ToolsSnapshot */
 /** @typedef {{ id: string, name: string, origin: string, profileUrl?: string }} Artist */
 /** @typedef {{ name: string, releaseUrl: string, exportUrl: string, bandId: string, batchId: string, redeemedUrl?: string | null }} Batch */
-/** @typedef {{ origin: string, releaseId: string, groupName: string, allowUnknownBalance?: boolean }} GenerationRequest */
+/** @typedef {{ origin: string, releaseId: string, groupName: string, runId: string, allowUnknownBalance?: boolean }} GenerationRequest */
 /** @typedef {{ artistName: string, releaseName: string, releaseUrl: string, releaseDate?: string | null, tracklist?: string[], visibility: Visibility }} ReleaseMetadata */
 /** @typedef {{ artist: Artist, releases: Record<string, ReleaseMetadata> }} MetadataCache */
 

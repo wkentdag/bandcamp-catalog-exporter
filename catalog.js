@@ -1,18 +1,21 @@
 // @ts-check
 
-import { readTools, generateBatch, saveExportRun, loadMetadataCache, requireHostAccess } from "./browser.js";
+import { readTools, readBatchInventory, readCodeBatch, generateBatch, saveExportRun, loadExportRun, loadMetadataCache, requireHostAccess } from "./browser.js";
 import { checkBatchOwner, parseArtist, parseRelease, parseCodeExport, fetchBandcampText, summarizeCodes } from "./bandcamp-data.js";
 import { discoverReleases } from "./discovery.js";
 import { readReleaseJson } from "./metadata-api.js";
-import { logDebugError } from "./debug.js";
+import { logDebug, logDebugError } from "./debug.js";
+import { withRunLock } from "./run-lock.js";
+import { checkExistingCode } from "./existing-codes.js";
 
 /** @typedef {import('./bandcamp-data.js').Artist} Artist */
 /** @typedef {import('./bandcamp-data.js').Release} Release */
 /** @typedef {import('./bandcamp-data.js').Batch} Batch */
 /** @typedef {import('./csv.js').ExportRow} ExportRow */
 /** @typedef {{ tabId: number, artist: Artist, snapshot: import('./bandcamp-data.js').ToolsSnapshot, allowUnknownBalance?: boolean, suppliedCodes?: Record<string, string> }} ExportContext */
-/** @typedef {{ release: Release, groupName: string, suppliedCode?: string | null, status: "pending" | "generating" | "reading" | "complete" | "error", batch: Batch | null, metadata?: import('./bandcamp-data.js').ReleaseMetadata | null, row: ExportRow | null, error: string | null }} ReleaseProgress */
-/** @typedef {{ id: string, artist: Artist, tabId: number, startedAt: string, updatedAt: string, status: "running" | "complete" | "failed", balance: number | null, allowUnknownBalance: boolean, releases: ReleaseProgress[], error: string | null }} CatalogRun */
+/** @typedef {{ release: Release, groupName: string, suppliedCode?: string | null, generationAttempted?: boolean, generationDispatched?: boolean, status: "pending" | "generating" | "reading" | "complete" | "error", batch: Batch | null, metadata?: import('./bandcamp-data.js').ReleaseMetadata | null, row: ExportRow | null, error: string | null }} ReleaseProgress */
+/** @typedef {{ id: string, revision?: number, artist: Artist, tabId: number, startedAt: string, updatedAt: string, status: "running" | "paused" | "complete" | "failed", balance: number | null, allowUnknownBalance: boolean, releases: ReleaseProgress[], error: string | null }} CatalogRun */
+/** @typedef {{ shouldStop?: () => boolean }} RunControl */
 
 /**
  * Read a batch that already exists. This path never generates codes.
@@ -52,65 +55,100 @@ async function readGeneratedRow(item, owner) {
 
 /** @param {CatalogRun} run @returns {ReleaseProgress | null} */
 export function retryableDownload(run) {
-  if (run.status !== "failed" || !Array.isArray(run.releases)) return null;
+  if (run.status === "complete" || !Array.isArray(run.releases)) return null;
   return run.releases.find((item) => item.batch && !item.row) || null;
 }
 
 /**
  * Recover only a known batch's download. Leave unprocessed releases untouched.
- * @param {CatalogRun} run
- * @param {(run: CatalogRun) => void} onProgress
- * @returns {Promise<void>}
- */
-export async function retryBatchDownload(run, onProgress) {
-  const item = retryableDownload(run);
-  if (!item) throw new Error("No saved batch is available to retry.");
-  item.status = "reading";
-  item.error = null;
-  run.error = null;
-  run.updatedAt = new Date().toISOString();
-  await saveExportRun(run);
-  onProgress(run);
-  try {
-    item.row = await readGeneratedRow(item, run.artist);
-    item.status = "complete";
-    run.status = run.releases.every((release) => release.status === "complete") ? "complete" : "failed";
-    run.error = run.status === "complete" ? null : "Download recovered. Other releases remain unprocessed.";
-  } catch (error) {
-    item.status = "error";
-    item.error = error instanceof Error ? error.message : "Could not read the saved batch.";
-    run.error = `${item.release.title}: ${item.error}`;
-  }
-  run.updatedAt = new Date().toISOString();
-  await saveExportRun(run);
-  onProgress(run);
-}
-
-/**
- * Export a fixed catalog snapshot in order. Never retry generation here.
- * Save each operation before it can consume codes and each confirmed result.
- * @param {ExportContext} context
+ * @param {CatalogRun} saved
  * @param {(run: CatalogRun) => void} onProgress
  * @returns {Promise<CatalogRun>}
  */
-export async function exportCatalog(context, onProgress) {
-  if (!context.snapshot.releases.length) throw new Error("No releases are available to export.");
-  const summary = summarizeCodes(context.snapshot.releases, context.suppliedCodes || {});
-  if (summary.error) throw new Error(summary.error);
-  const id = `${Date.now()}-${crypto.randomUUID().slice(0, 8)}`;
-  const now = new Date().toISOString();
-  /** @type {CatalogRun} */
-  const run = {
-    id, artist: context.artist, tabId: context.tabId,
-    startedAt: now, updatedAt: now, status: "running",
-    balance: context.snapshot.balance, error: null,
-    allowUnknownBalance: context.allowUnknownBalance === true,
-    releases: context.snapshot.releases.map((release) => ({
-      release: { ...release }, groupName: `catalog-export-${id}-${release.id}`,
-      suppliedCode: (context.suppliedCodes?.[release.id] || "").trim() || null,
-      status: "pending", batch: null, metadata: null, row: null, error: null,
-    })),
-  };
+export function retryBatchDownload(saved, onProgress) {
+  return withRunLock(async () => {
+    const run = await loadExportRun();
+    if (!run || run.id !== saved.id) throw new Error("The saved export changed. Reload the exporter.");
+    const item = retryableDownload(run);
+    if (!item) throw new Error("No saved batch is available to retry.");
+    item.status = "reading";
+    item.error = null;
+    run.error = null;
+    run.updatedAt = new Date().toISOString();
+    await saveExportRun(run);
+    onProgress(run);
+    try {
+      item.row = await readGeneratedRow(item, run.artist);
+      item.status = "complete";
+      run.status = run.releases.every((release) => release.row) ? "complete" : "paused";
+      run.error = run.status === "complete" ? null : "Download recovered. Other releases remain unprocessed.";
+    } catch (error) {
+      item.status = "error";
+      item.error = error instanceof Error ? error.message : "Could not read the saved batch.";
+      run.status = "failed";
+      run.error = `${item.release.title}: ${item.error}`;
+    }
+    run.updatedAt = new Date().toISOString();
+    await saveExportRun(run);
+    onProgress(run);
+    return run;
+  });
+}
+
+/**
+ * Export a fixed catalog snapshot in order. Reconcile before any retry.
+ * Save each operation before it can consume codes and each confirmed result.
+ * @param {ExportContext} context
+ * @param {(run: CatalogRun) => void} onProgress
+ * @param {RunControl} [control]
+ * @returns {Promise<CatalogRun>}
+ */
+export function exportCatalog(context, onProgress, control = {}) {
+  return withRunLock(async () => {
+    if (!context.snapshot.releases.length) throw new Error("No releases are available to export.");
+    const summary = summarizeCodes(context.snapshot.releases, context.suppliedCodes || {});
+    if (summary.error) throw new Error(summary.error);
+    const id = `${Date.now()}-${crypto.randomUUID().slice(0, 8)}`;
+    const now = new Date().toISOString();
+    /** @type {CatalogRun} */
+    const run = {
+      id, artist: context.artist, tabId: context.tabId,
+      startedAt: now, updatedAt: now, status: "running",
+      balance: context.snapshot.balance, error: null,
+      allowUnknownBalance: context.allowUnknownBalance === true,
+      releases: context.snapshot.releases.map((release) => ({
+        release: { ...release }, groupName: `catalog-export-${id}-${release.id}`,
+        suppliedCode: (context.suppliedCodes?.[release.id] || "").trim() || null,
+        generationAttempted: false, generationDispatched: false,
+        status: "pending", batch: null, metadata: null, row: null, error: null,
+      })),
+    };
+    await saveExportRun(run, true);
+    return processRun(run, onProgress, control);
+  });
+}
+
+/** @param {string} runId @param {number} tabId @param {(run: CatalogRun) => void} onProgress @param {RunControl} [control] */
+export function resumeCatalog(runId, tabId, onProgress, control = {}) {
+  return withRunLock(async () => {
+    const run = await loadExportRun();
+    if (!run || run.id !== runId) throw new Error("The saved export changed. Reload the exporter.");
+    if (run.status === "complete") return run;
+    run.tabId = tabId;
+    return processRun(run, onProgress, control, true);
+  });
+}
+
+/** @param {ReleaseProgress} item @returns {boolean} */
+function uncertainGeneration(item) {
+  return !item.suppliedCode && !item.batch && (item.generationAttempted === true || item.generationDispatched === true ||
+    (item.generationAttempted === undefined && ["generating", "reading", "error"].includes(item.status)));
+}
+
+/** @param {CatalogRun} run @param {(run: CatalogRun) => void} onProgress @param {RunControl} control @param {boolean} [resuming] */
+async function processRun(run, onProgress, control, resuming = false) {
+  run.status = "running";
+  run.error = null;
 
   async function persist() {
     run.updatedAt = new Date().toISOString();
@@ -118,10 +156,47 @@ export async function exportCatalog(context, onProgress) {
     onProgress(run);
   }
 
+  async function stopRequested() {
+    if (!control.shouldStop?.()) return false;
+    run.status = "paused";
+    run.error = null;
+    await persist();
+    logDebug("Export paused. Completed rows and known batches were preserved.");
+    return true;
+  }
+
   await persist();
   for (const item of run.releases) {
+    if (item.row) { item.status = "complete"; continue; }
+    if (await stopRequested()) return run;
     try {
-      const before = await readTools(context.tabId);
+      if (!item.suppliedCode && !item.batch) {
+        const inventory = await readBatchInventory(run.tabId);
+        if (inventory.origin !== run.artist.origin) throw new Error("The Bandcamp account changed.");
+        const matches = inventory.batches.filter((batch) => batch.name === item.groupName);
+        if (matches.length > 1) throw new Error(`More than one batch matches “${item.groupName}”. Check the Tools page.`);
+        if (matches.length) {
+          item.batch = await readCodeBatch(run.tabId, matches[0]);
+          checkBatchOwner(item.batch, run.artist);
+          item.status = "reading";
+          logDebug(`Recovered the existing named batch for ${item.release.id}. No codes generated.`);
+          await persist();
+        } else if (uncertainGeneration(item)) {
+          throw Object.assign(new Error(`Could not establish the result for batch “${item.groupName}”. Refresh the Tools page and Resume again after checking that batch.`),
+            { name: "UncertainGenerationError" });
+        }
+        if (await stopRequested()) return run;
+      }
+      if (item.batch) {
+        item.status = "reading";
+        await persist();
+        item.row = await readGeneratedRow(item, run.artist);
+        item.status = "complete";
+        item.error = null;
+        await persist();
+        continue;
+      }
+      const before = await readTools(run.tabId);
       if (before.origin !== run.artist.origin) throw new Error("The Bandcamp account changed.");
       if (!item.suppliedCode && ((before.balance === null && !run.allowUnknownBalance) || (before.balance !== null && before.balance < 100))) {
         throw new Error("Fewer than 100 codes remain, or the allowance could not be read.");
@@ -129,6 +204,7 @@ export async function exportCatalog(context, onProgress) {
       if (!before.releases.some((release) => release.id === item.release.id)) {
         throw new Error("The release is no longer available in the catalog.");
       }
+      if (await stopRequested()) return run;
       const cached = await loadMetadataCache(run.artist.origin, run.artist.id);
       let metadata = cached?.releases[item.release.id] || null;
       let owner = cached?.artist || run.artist;
@@ -163,10 +239,17 @@ export async function exportCatalog(context, onProgress) {
       }
       item.metadata = metadata;
       run.balance = before.balance;
+      item.error = null;
+      if (await stopRequested()) return run;
       if (item.suppliedCode) {
         if (!metadata) throw new Error("Release metadata is unavailable for the supplied code.");
         item.status = "reading";
         await persist();
+        if (resuming) {
+          const check = await checkExistingCode({ tabId: run.tabId, artist: run.artist, snapshot: before }, item.release, before, item.suppliedCode);
+          if (check.status === "redeemed" || check.status === "not-found") throw new Error(check.message);
+          if (await stopRequested()) return run;
+        }
         item.row = { artistName: metadata.artistName, releaseName: metadata.releaseName,
           releaseUrl: metadata.releaseUrl, code: item.suppliedCode,
           redemptionUrl: new URL("/yum", run.artist.origin).href };
@@ -176,25 +259,45 @@ export async function exportCatalog(context, onProgress) {
       }
       // Check CSV access before spending the allowance on a new batch.
       await requireHostAccess("https://bandcamp.com");
+      if (await stopRequested()) return run;
       item.status = "generating";
+      item.generationAttempted = true;
       await persist();
+      if (control.shouldStop?.()) {
+        item.generationAttempted = false;
+        item.status = "pending";
+        if (await stopRequested()) return run;
+      }
 
-      const result = await generateBatch(context.tabId, {
+      const result = await generateBatch(run.tabId, {
         origin: run.artist.origin, releaseId: item.release.id, groupName: item.groupName,
-        allowUnknownBalance: run.allowUnknownBalance,
+        runId: run.id, allowUnknownBalance: run.allowUnknownBalance,
       });
       item.batch = result.batch;
       run.balance = result.balance;
       item.status = "reading";
       await persist();
+      if (await stopRequested()) return run;
       item.row = await readGeneratedRow(item, run.artist);
       item.status = "complete";
       await persist();
     } catch (error) {
       const stage = item.status;
+      // A worker may have saved the receipt after this tab lost its response.
+      const saved = await loadExportRun().catch(() => null);
+      const receipt = saved?.id === run.id ? saved.releases.find((entry) => entry.release.id === item.release.id) : null;
+      if (receipt?.batch && saved) {
+        item.batch = receipt.batch;
+        run.balance = saved.balance;
+      }
+      if (receipt?.generationDispatched !== undefined) item.generationDispatched = receipt.generationDispatched;
+      if (receipt?.generationAttempted === false || (error && typeof error === "object" && "generationConfirmed" in error && error.generationConfirmed === false)) {
+        item.generationAttempted = false;
+        item.generationDispatched = false;
+      }
       item.status = "error";
       item.error = error instanceof Error ? error.message : "Could not export this release.";
-      run.status = "failed";
+      run.status = error instanceof Error && error.name === "UncertainGenerationError" ? "paused" : "failed";
       run.error = `${item.release.title}: ${item.error}`;
       if (!item.suppliedCode && (stage === "generating" || stage === "reading")) {
         run.error += ` Check Bandcamp for batch “${item.groupName}” before trying again.`;

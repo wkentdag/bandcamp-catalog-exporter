@@ -121,13 +121,15 @@ li {
   margin-top: 8px;
 }
 
-#generate {
+#generate,
+#resume-export {
   background: #00677a;
   border-color: #00677a;
   color: #fff;
 }
 
-#generate:hover:enabled {
+#generate:hover:enabled,
+#resume-export:hover:enabled {
   background: #005567;
 }
 

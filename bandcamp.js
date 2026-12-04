@@ -4,6 +4,30 @@
   const FORM = 'form[data-test="codes-form"]';
   const DIALOG = '[data-test="generate-codes-dialog"]';
 
+  /** @returns {import('./bandcamp-data.js').BatchSummary[]} */
+  function batchSummaries() {
+    return [...document.querySelectorAll('table[data-test="codes-table"] tbody tr')].flatMap((row, rowIndex) => {
+      const release = row.querySelector("td.release-title a");
+      if (!(row instanceof HTMLTableRowElement) || !(release instanceof HTMLAnchorElement)) return [];
+      const counts = row.cells[2]?.textContent.match(/([\d,]+)\s+of\s+([\d,]+)\s+codes redeemed/i);
+      if (!counts) return [];
+      const redeemed = Number(counts[1].replaceAll(",", ""));
+      const total = Number(counts[2].replaceAll(",", ""));
+      if (!Number.isSafeInteger(total) || !Number.isSafeInteger(redeemed) || redeemed > total) return [];
+      const redeemedLink = row.cells[2].querySelector('a[href*="/redeemed_codes.csv"]');
+      return [{ name: row.cells[1].textContent.trim(), releaseUrl: release.href,
+        rowIndex, redeemed, total, remaining: total - redeemed,
+        redeemedUrl: redeemedLink instanceof HTMLAnchorElement ? redeemedLink.href : null }];
+    });
+  }
+
+  async function readBatchInventory() {
+    if (!/^\/tools\/?$/.test(location.pathname)) throw new Error("Open your Bandcamp Tools page.");
+    await waitFor(() => document.querySelector('table[data-test="codes-table"] tbody') || document.querySelector(FORM),
+      "the code batch table", 45000);
+    return { origin: location.origin, batches: batchSummaries() };
+  }
+
   /** @param {string} selector @returns {HTMLElement} */
   function required(selector) {
     const element = document.querySelector(selector);
@@ -76,23 +100,12 @@
       throw new Error("The displayed allowance and quantity limit differ. Check the Tools page.");
     }
     return {
+      driverVersion: 2,
       origin: location.origin,
       balance: displayed ?? maximum,
       releases, excludedTracks, unsupported,
       batchCount: document.querySelectorAll('table[data-test="codes-table"] tbody tr').length,
-      batches: [...document.querySelectorAll('table[data-test="codes-table"] tbody tr')].flatMap((row, rowIndex) => {
-        const release = row.querySelector("td.release-title a");
-        if (!(row instanceof HTMLTableRowElement) || !(release instanceof HTMLAnchorElement)) return [];
-        const counts = row.cells[2]?.textContent.match(/([\d,]+)\s+of\s+([\d,]+)\s+codes redeemed/i);
-        if (!counts) return [];
-        const redeemed = Number(counts[1].replaceAll(",", ""));
-        const total = Number(counts[2].replaceAll(",", ""));
-        if (!Number.isSafeInteger(total) || !Number.isSafeInteger(redeemed) || redeemed > total) return [];
-        const redeemedLink = row.cells[2].querySelector('a[href*="/redeemed_codes.csv"]');
-        return [{ name: row.cells[1].textContent.trim(), releaseUrl: release.href,
-          rowIndex, redeemed, total, remaining: total - redeemed,
-          redeemedUrl: redeemedLink instanceof HTMLAnchorElement ? redeemedLink.href : null }];
-      }),
+      batches: batchSummaries(),
     };
   }
 
@@ -223,6 +236,8 @@
       const balance = currentQuantity instanceof HTMLInputElement && /^\d+$/.test(currentQuantity.max)
         ? Number(currentQuantity.max) : null;
       return { batch, balance };
+    } catch (error) {
+      throw Object.assign(error instanceof Error ? error : new Error("Code generation failed."), { generationConfirmed: confirmed });
     } finally {
       if (!confirmed) {
         const cancel = document.querySelector(`${DIALOG} .cancel button`);
@@ -278,19 +293,26 @@
   }
 
   chrome.runtime.onMessage.addListener((message, sender, respond) => {
-    if (sender.id !== chrome.runtime.id || !sender.url?.startsWith(chrome.runtime.getURL("export.html")) ||
-        message?.source !== "bandcamp-catalog-exporter") return;
+    const fromExporter = sender.url?.startsWith(chrome.runtime.getURL("export.html")) && message?.source === "bandcamp-catalog-exporter";
+    const fromWorker = !sender.tab && message?.source === "bandcamp-catalog-exporter-generation-driver" && message.command === "generate-batch";
+    if (sender.id !== chrome.runtime.id || (!fromExporter && !fromWorker)) return;
+    if (message.command === "generate-batch" && !fromWorker) return;
     const actions = {
       "read-tools": () => readTools(),
+      "read-batches": () => readBatchInventory(),
       "read-batch": () => readBatch(message.groupName, message.releaseUrl, message.rowIndex),
       "check-form": () => checkForm(message.releaseId),
-      "generate-batch": () => generateBatch(message.request),
+      "generate-batch": () => navigator.locks.request("bandcamp-catalog-exporter-native-generation", { ifAvailable: true }, (lock) => {
+        if (!lock) throw new Error("Another code-generation operation is still finishing on Bandcamp.");
+        return generateBatch(message.request);
+      }),
     };
     const action = actions[message.command];
     if (!action) return;
     Promise.resolve().then(action).then(
       (data) => respond({ ok: true, data }),
-      (error) => respond({ ok: false, error: error instanceof Error ? error.message : "Bandcamp page check failed." }),
+      (error) => respond({ ok: false, error: error instanceof Error ? error.message : "Bandcamp page check failed.",
+        generationConfirmed: error.generationConfirmed ?? (message.command === "generate-batch" ? false : undefined) }),
     );
     return true;
   });

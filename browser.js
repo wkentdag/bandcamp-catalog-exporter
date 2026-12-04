@@ -1,6 +1,7 @@
 // Keep Chrome API calls here; use JSDoc types from the data and catalog modules.
 
 import { logDebug, logDebugError } from "./debug.js";
+import { withStateLock } from "./run-lock.js";
 
 /** @returns {string} */
 export function getExtensionVersion() {
@@ -25,8 +26,15 @@ export async function getToolsTabs() {
 }
 
 /** @param {number} tabId @returns {Promise<import('./bandcamp-data.js').ToolsSnapshot>} */
-export function readTools(tabId) {
-  return sendCommand(tabId, "read-tools");
+export async function readTools(tabId) {
+  const snapshot = await sendCommand(tabId, "read-tools");
+  if (snapshot?.driverVersion !== 2) throw new Error("Reload your Bandcamp Tools tab to use the updated exporter.");
+  return snapshot;
+}
+
+/** @param {number} tabId @returns {Promise<{ origin: string, batches: import('./bandcamp-data.js').BatchSummary[] }>} */
+export function readBatchInventory(tabId) {
+  return sendCommand(tabId, "read-batches");
 }
 
 /** @param {number} tabId @returns {Promise<import('./bandcamp-data.js').Batch>} */
@@ -49,8 +57,13 @@ export function checkForm(tabId, releaseId) {
  * @param {import('./bandcamp-data.js').GenerationRequest} request
  * @returns {Promise<{ batch: import('./bandcamp-data.js').Batch, balance: number | null }>}
  */
-export function generateBatch(tabId, request) {
-  return sendCommand(tabId, "generate-batch", { request });
+export async function generateBatch(tabId, request) {
+  const response = await chrome.runtime.sendMessage({ source: "bandcamp-catalog-exporter-generation", tabId, request });
+  if (!response?.ok) {
+    throw Object.assign(new Error(response?.error || "Code generation was interrupted. Resume to check the named batch."),
+      { generationConfirmed: response?.generationConfirmed });
+  }
+  return response.data;
 }
 
 let storageConfigured = false;
@@ -109,10 +122,32 @@ export async function loadExportRun() {
   return currentExport || null;
 }
 
-/** @param {import('./catalog.js').CatalogRun} run @returns {Promise<void>} */
-export async function saveExportRun(run) {
-  await configureStorage();
-  await chrome.storage.local.set({ currentExport: run });
+/** @param {import('./catalog.js').CatalogRun} run @param {boolean} [create] @returns {Promise<void>} */
+export async function saveExportRun(run, create = false) {
+  await withStateLock(async () => {
+    await configureStorage();
+    const saved = await loadExportRun();
+    if (create ? !!saved : saved?.id !== run.id) {
+      throw new Error("Saved export progress changed. Open the saved export or choose Start new export.");
+    }
+    run.revision = (saved?.revision || 0) + 1;
+    await chrome.storage.local.set({ currentExport: run });
+  });
+}
+
+/** @param {string} runId @returns {Promise<void>} */
+export async function clearExportRun(runId) {
+  await withStateLock(async () => {
+    if ((await loadExportRun())?.id !== runId) throw new Error("The saved export changed. Reload the exporter.");
+    await chrome.storage.local.remove("currentExport");
+  });
+}
+
+/** @param {() => void} listener */
+export function watchExportRun(listener) {
+  chrome.storage.onChanged.addListener((changes, area) => {
+    if (area === "local" && changes.currentExport) listener();
+  });
 }
 
 /** @param {number} tabId @param {string} command @param {object} [payload] */

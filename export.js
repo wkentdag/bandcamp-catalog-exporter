@@ -1,14 +1,15 @@
 // @ts-check
 
-import { getExtensionVersion, getToolsTabs, readTools, readExistingBatch, loadExportRun, loadMetadataCache, saveMetadataCache, clearMetadataCache, setMetadataCacheEnabled } from "./browser.js";
+import { getExtensionVersion, getToolsTabs, readTools, readExistingBatch, loadExportRun, clearExportRun, watchExportRun, loadMetadataCache, saveMetadataCache, clearMetadataCache, setMetadataCacheEnabled } from "./browser.js";
 import { parseArtist, checkBatchOwner, fetchBandcampText, isBandcampUrl, summarizeCodes } from "./bandcamp-data.js";
 import { downloadCatalogCsv } from "./csv.js";
-import { exportCatalog, retryableDownload, retryBatchDownload } from "./catalog.js";
+import { exportCatalog, resumeCatalog, retryableDownload, retryBatchDownload } from "./catalog.js";
 import { discoverReleases } from "./discovery.js";
 import { needsReleaseDetails, withMetadata } from "./metadata.js";
 import { logDebug, logDebugError, getDebugLog, subscribeDebugLog, clearDebugLog } from "./debug.js";
 import { readArtistJson } from "./metadata-api.js";
 import { releaseBatches, chooseExistingCode, checkExistingCode } from "./existing-codes.js";
+import { withRunLock, exportIsActive } from "./run-lock.js";
 
 /** @typedef {import('./csv.js').ExportRow} ExportRow */
 /** @typedef {import('./catalog.js').ExportContext} ExportContext */
@@ -34,6 +35,11 @@ const retryDetails = /** @type {HTMLButtonElement} */ (document.getElementById("
 const detailsStatus = /** @type {HTMLElement} */ (document.getElementById("details-status"));
 const clearMetadata = /** @type {HTMLButtonElement} */ (document.getElementById("clear-metadata"));
 const disableMetadata = /** @type {HTMLInputElement} */ (document.getElementById("disable-metadata"));
+const runControls = /** @type {HTMLElement} */ (document.getElementById("run-controls"));
+const runActivity = /** @type {HTMLElement} */ (document.getElementById("run-activity"));
+const stopExport = /** @type {HTMLButtonElement} */ (document.getElementById("stop-export"));
+const resumeExport = /** @type {HTMLButtonElement} */ (document.getElementById("resume-export"));
+const newExport = /** @type {HTMLButtonElement} */ (document.getElementById("new-export"));
 
 /** @type {ExportContext | null} */
 let current = null;
@@ -54,6 +60,10 @@ let codesOrigin = "";
 let detailsLoading = false;
 let detailsStartedAt = 0;
 let clearingMetadata = false;
+let runOperation = false;
+let stopRequested = false;
+let activeElsewhere = false;
+let refreshingSaved = false;
 /** @type {string | null} */
 let readingCodeId = null;
 /** @type {Set<string>} */
@@ -180,7 +190,17 @@ function suppliedRecord() {
 }
 
 function updateControls() {
-  const locked = busy || loadingSavedRun || clearingMetadata || !!readingCodeId;
+  const locked = busy || loadingSavedRun || clearingMetadata || !!readingCodeId || activeElsewhere;
+  runActivity.hidden = !activeElsewhere;
+  runActivity.textContent = "Another export operation is running. Saved progress updates here. Wait for it to finish before continuing.";
+  runControls.hidden = !currentRun;
+  stopExport.hidden = !runOperation;
+  stopExport.disabled = stopRequested;
+  stopExport.textContent = stopRequested ? "Stopping…" : "Stop";
+  resumeExport.hidden = !currentRun || currentRun.status === "complete" || runOperation;
+  resumeExport.disabled = locked;
+  newExport.disabled = locked || runOperation;
+  scan.hidden = generationAttempted;
   scan.disabled = locked;
   tabs.disabled = locked;
   retryDownload.disabled = locked;
@@ -207,6 +227,7 @@ function updateControls() {
   generate.disabled = locked || generationAttempted || !current?.artist.id || !selected.length || !!summary.error || selected.some((release) => invalidExistingCode(release.id)) ||
     (balance != null && balance < summary.required);
   generate.textContent = summary.supplied > 0 && summary.required === 0 ? "Export CSV" : "Export selected";
+  generate.hidden = generationAttempted;
   selectAll.disabled = locked || generationAttempted || !current?.snapshot.releases.length;
   for (const input of document.querySelectorAll('#release-list input')) {
     if (input instanceof HTMLInputElement) input.disabled = locked || generationAttempted;
@@ -600,7 +621,7 @@ function renderProgress(run) {
   progress.max = run.releases.length;
   progress.value = completed;
   const states = {
-    pending: run.status === "failed" ? "Not processed" : "Queued",
+    pending: run.status !== "running" ? "Not processed" : "Queued",
     generating: "Generating…", reading: "Reading…", complete: "Done", error: "Failed",
   };
   const items = new Map([...document.querySelectorAll("#release-list li")].map((item) => [item.getAttribute("data-release-id"), item]));
@@ -611,6 +632,12 @@ function renderProgress(run) {
       state.textContent = states[item.status];
       state.classList.toggle("error", item.status === "error");
     }
+    if (item.row && sameAccount) {
+      const input = items.get(item.release.id)?.querySelector("input[data-code-id]");
+      if (input instanceof HTMLInputElement) input.value = item.row.code;
+      const codeState = document.getElementById(`code-state-${item.release.id}`);
+      if (codeState) codeState.hidden = true;
+    }
   });
   const balance = run.balance === null ? "Code allowance unavailable" : `${run.balance.toLocaleString()} codes remaining`;
   if (current && sameAccount) {
@@ -619,26 +646,32 @@ function renderProgress(run) {
     setText("export-summary", `${completed} of ${run.releases.length} completed · ${balance}`);
   }
   showDownloadRecovery(run);
+  exportRows = run.releases.flatMap((item) => item.row ? [item.row] : []);
+  csvResult.hidden = exportRows.length === 0;
+  download.textContent = run.status === "complete" ? "Download CSV" : "Download partial CSV";
+  setText("csv-ready", `${exportRows.length} of ${run.releases.length} releases ready to download.`);
   if (run.status === "complete") {
-    exportRows = run.releases.flatMap((item) => item.row ? [item.row] : []);
-    setText("csv-ready", `${run.artist.name} · ${exportRows.length} codes ready to download.`);
-    csvResult.hidden = false;
     exportMessage(`${completed} of ${run.releases.length} releases complete. CSV ready.`);
+  } else if (run.status === "paused") {
+    exportMessage(`Paused after ${completed} of ${run.releases.length} releases. ${run.error || "Resume to continue."}`, !!run.error);
   } else if (run.status === "failed") {
     const reading = run.releases.find((item) => item.status === "reading");
     if (busy && reading && !run.error) exportMessage(`Reading the existing batch for ${reading.release.title}… No codes generated.`);
     else exportMessage(`Stopped after ${completed} of ${run.releases.length} releases. ${run.error || "The saved download is incomplete. Retry uses no codes."}`, true);
+  } else if (!runOperation && !activeElsewhere) {
+    exportMessage(`Saved progress: ${completed} of ${run.releases.length} releases complete. Resume to continue.`);
   } else {
     const active = run.releases.find((item) => item.status === "generating" || item.status === "reading");
     exportMessage(`${completed} of ${run.releases.length} releases complete.${active ? ` ${states[active.status]} ${active.release.title}` : ""}`);
   }
+  updateControls();
 }
 
 /** @param {CatalogRun} run */
 function showDownloadRecovery(run) {
   recovery.hidden = true;
   const item = retryableDownload(run);
-  if (!item?.batch) return;
+  if (!item?.batch || runOperation || activeElsewhere) return;
   try {
     checkBatchOwner(item.batch, run.artist);
   } catch {
@@ -651,7 +684,7 @@ function showDownloadRecovery(run) {
 
 async function retrySavedDownload() {
   const run = currentRun;
-  if (busy || loadingSavedRun || !run || !retryableDownload(run)) return;
+  if (busy || activeElsewhere || loadingSavedRun || !run || !retryableDownload(run)) return;
   busy = true;
   updateControls();
   try {
@@ -665,27 +698,116 @@ async function retrySavedDownload() {
   }
 }
 
+/** @param {CatalogRun} saved */
+function showSavedRun(saved) {
+  generationAttempted = true;
+  currentRun = saved;
+  codesOrigin = saved.artist.origin;
+  suppliedCodes = new Map(saved.releases.filter((entry) => entry.suppliedCode)
+    .map((entry) => [entry.release.id, entry.suppliedCode || ""]));
+  current = { tabId: saved.tabId, artist: saved.artist, snapshot: {
+    origin: saved.artist.origin, balance: saved.balance,
+    releases: saved.releases.map((entry) => withMetadata(entry.release, entry.metadata || undefined)),
+    excludedTracks: 0, unsupported: [], batchCount: saved.releases.filter((entry) => entry.batch).length,
+  } };
+  renderAccount(current);
+  renderProgress(saved);
+}
+
+async function refreshSavedExport() {
+  if (refreshingSaved || busy || runOperation || readingCodeId || loadingSavedRun) return;
+  refreshingSaved = true;
+  try {
+    const active = await exportIsActive();
+    const saved = await loadExportRun();
+    if (busy || runOperation || readingCodeId || loadingSavedRun) return;
+    const changed = activeElsewhere !== active;
+    activeElsewhere = active;
+    if (saved && (saved.id !== currentRun?.id || saved.revision !== currentRun?.revision || saved.updatedAt !== currentRun?.updatedAt || changed)) {
+      showSavedRun(saved);
+    } else if (!saved && currentRun) {
+      resetExportView();
+      message("The saved export was replaced in another tab. Scan catalog to begin.");
+    }
+    updateControls();
+  } catch (error) {
+    logDebugError("Could not refresh saved export progress.", error);
+  } finally {
+    refreshingSaved = false;
+  }
+}
+
+function resetExportView() {
+  currentRun = null;
+  current = null;
+  generationAttempted = false;
+  stopRequested = false;
+  exportRows = [];
+  suppliedCodes.clear();
+  selectedIds.clear();
+  reviewedIds.clear();
+  manualCodeIds.clear();
+  codeChecks.clear();
+  codeReadErrors.clear();
+  account.hidden = true;
+  csvResult.hidden = true;
+  recovery.hidden = true;
+  progress.hidden = true;
+  exportMessage("");
+  updateControls();
+}
+
+async function startNewExport() {
+  const saved = currentRun;
+  if (!saved || busy || runOperation || activeElsewhere) return;
+  if (!window.confirm("Replace the saved export progress? Download its CSV first. Existing Bandcamp batches will remain. A new export can use more codes.")) return;
+  busy = true;
+  updateControls();
+  try {
+    await withRunLock(() => clearExportRun(saved.id));
+    resetExportView();
+    await scanCatalog();
+  } catch (error) {
+    exportMessage(error instanceof Error ? error.message : "Could not start a new export.", true);
+  } finally {
+    busy = false;
+    updateControls();
+  }
+}
+
+async function resumeSavedExport() {
+  const saved = currentRun;
+  if (!saved || busy || activeElsewhere || saved.status === "complete") return;
+  busy = true;
+  runOperation = true;
+  stopRequested = false;
+  updateControls();
+  try {
+    const matching = (await getToolsTabs()).filter((tab) => new URL(tab.url).origin === saved.artist.origin);
+    const tab = matching.find((item) => item.id === saved.tabId) || matching[0];
+    if (!tab) throw new Error(`Open the Tools page for ${saved.artist.name}, then click Resume.`);
+    const required = saved.releases.filter((item) => !item.row && !item.batch && !item.suppliedCode && !item.generationAttempted).length * 100;
+    if (required && !window.confirm(`Resume this export? It can use up to ${required.toLocaleString()} new codes. Completed releases and existing batches will be reused. Check your Bandcamp allowance before continuing.`)) return;
+    await resumeCatalog(saved.id, tab.id, renderProgress, { shouldStop: () => stopRequested });
+  } catch (error) {
+    exportMessage(error instanceof Error ? error.message : "Could not resume the saved export.", true);
+  } finally {
+    runOperation = false;
+    busy = false;
+    if (currentRun) renderProgress(currentRun);
+    updateControls();
+    await refreshSavedExport();
+  }
+}
+
 async function initialize() {
   updateControls();
   try {
     const saved = await loadExportRun();
+    activeElsewhere = await exportIsActive();
     logDebug(saved ? `Saved export found: ${saved.status}, ${saved.releases.length} releases.` : "No saved export found.");
-    const item = saved ? retryableDownload(saved) : null;
-    if (saved && item?.batch) {
-      checkBatchOwner(item.batch, saved.artist);
-      generationAttempted = true;
-      currentRun = saved;
-      codesOrigin = saved.artist.origin;
-      suppliedCodes = new Map(saved.releases.filter((entry) => entry.suppliedCode)
-        .map((entry) => [entry.release.id, entry.suppliedCode || ""]));
-      current = { tabId: saved.tabId, artist: saved.artist, snapshot: {
-        origin: saved.artist.origin, balance: saved.balance,
-        releases: saved.releases.map((entry) => entry.release),
-        excludedTracks: 0, unsupported: [], batchCount: saved.releases.filter((entry) => entry.batch).length,
-      } };
-      renderAccount(current);
-      setText("artist-name", `Saved export: ${saved.artist.name}`);
-      renderProgress(saved);
+    if (saved) {
+      showSavedRun(saved);
       return;
     }
   } catch (error) {
@@ -695,12 +817,12 @@ async function initialize() {
     loadingSavedRun = false;
     updateControls();
   }
-  await scanCatalog();
+  if (!activeElsewhere) await scanCatalog();
 }
 
 async function startCatalogExport() {
   const context = current;
-  if (busy || readingCodeId || generationAttempted || !context) return;
+  if (busy || activeElsewhere || readingCodeId || generationAttempted || !context) return;
   busy = true;
   updateControls();
   exportMessage("Checking the catalog and allowance…");
@@ -749,17 +871,24 @@ async function startCatalogExport() {
       return;
     }
     generationAttempted = true;
+    runOperation = true;
+    stopRequested = false;
     message("");
     allowanceWarning.hidden = true;
     codeWarning.hidden = true;
     const run = await exportCatalog({ ...context, snapshot: { ...before, releases },
-      suppliedCodes: values, allowUnknownBalance: required > 0 && before.balance === null }, renderProgress);
+      suppliedCodes: values, allowUnknownBalance: required > 0 && before.balance === null }, renderProgress,
+      { shouldStop: () => stopRequested });
     context.snapshot.balance = run.balance;
   } catch (error) {
     exportMessage(error instanceof Error ? error.message : "Could not export the catalog.", true);
   } finally {
+    runOperation = false;
     busy = false;
+    if (generationAttempted && !currentRun) generationAttempted = false;
+    if (currentRun) renderProgress(currentRun);
     updateControls();
+    await refreshSavedExport();
   }
 }
 
@@ -775,6 +904,15 @@ selectAll.addEventListener("click", () => {
 });
 generate.addEventListener("click", startCatalogExport);
 retryDownload.addEventListener("click", retrySavedDownload);
+stopExport.addEventListener("click", () => {
+  if (!runOperation) return;
+  stopRequested = true;
+  logDebug("Stop requested. Waiting for the current operation to finish.");
+  exportMessage("Stopping after the current operation finishes…");
+  updateControls();
+});
+resumeExport.addEventListener("click", resumeSavedExport);
+newExport.addEventListener("click", startNewExport);
 retryDetails.addEventListener("click", () => {
   if (current && !busy && !detailsLoading && !generationAttempted) loadAccountDetails(current, null, true);
 });
@@ -783,4 +921,6 @@ download.addEventListener("click", () => {
 });
 initializeDebugPane();
 initializeDeveloperPane();
+watchExportRun(() => { refreshSavedExport(); });
+setInterval(() => { refreshSavedExport(); }, 1500);
 initialize();

@@ -18,6 +18,7 @@
         <select id="tools-tab"><option value="">No Tools tab selected</option></select>
       </div>
       <p id="status" role="status" aria-live="polite" hidden></p>
+      <p id="run-activity" class="muted" role="status" hidden></p>
 
       <section id="account" hidden>
         <h2 id="artist-name"></h2>
@@ -38,6 +39,11 @@
       </section>
       <progress id="export-progress" value="0" max="1" aria-label="Completed releases" hidden></progress>
       <p id="export-status" role="status" aria-live="polite" hidden></p>
+      <div id="run-controls" class="toolbar" hidden>
+        <button id="stop-export" type="button" hidden>Stop</button>
+        <button id="resume-export" type="button" hidden>Resume</button>
+        <button id="new-export" class="text-button" type="button">Start new export</button>
+      </div>
       <div id="download-recovery" hidden>
         <p id="recovery-summary"></p>
         <div class="toolbar">
