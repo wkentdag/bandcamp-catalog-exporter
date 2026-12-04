@@ -6,6 +6,18 @@
 /** @typedef {{ name: string, releaseUrl: string, exportUrl: string, bandId: string, batchId: string }} Batch */
 /** @typedef {{ origin: string, releaseId: string, groupName: string }} GenerationRequest */
 
+/** @param {Batch} batch @param {Artist} owner @returns {void} */
+export function checkBatchOwner(batch, owner) {
+  if (batch.bandId !== owner.id || new URL(batch.releaseUrl).origin !== owner.origin) {
+    throw new Error("This batch does not match the artist account. Label accounts are not verified yet.");
+  }
+  const url = new URL(batch.exportUrl);
+  if (url.origin !== "https://bandcamp.com" || url.pathname !== "/download_codes.csv" ||
+      url.searchParams.get("band_id") !== owner.id || url.searchParams.get("id") !== batch.batchId) {
+    throw new Error("The batch export URL does not match the account and batch.");
+  }
+}
+
 /**
  * Read the artist identity from a public page, not the Tools page.
  * @param {string} html

@@ -1,4 +1,4 @@
-// Keep Chrome API calls here; application data types are defined in bandcamp-data.js.
+// Keep Chrome API calls here; use JSDoc types from the data and catalog modules.
 
 /** @returns {Promise<{ id: number, title: string, url: string }[]>} */
 export async function getToolsTabs() {
@@ -30,6 +30,17 @@ export function checkForm(tabId, releaseId) {
  */
 export function generateBatch(tabId, request) {
   return sendCommand(tabId, "generate-batch", { request });
+}
+
+let storageConfigured = false;
+
+/** @param {import('./catalog.js').CatalogRun} run @returns {Promise<void>} */
+export async function saveExportRun(run) {
+  if (!storageConfigured) {
+    await chrome.storage.local.setAccessLevel({ accessLevel: "TRUSTED_CONTEXTS" });
+    storageConfigured = true;
+  }
+  await chrome.storage.local.set({ currentExport: run });
 }
 
 /** @param {number} tabId @param {string} command @param {object} [payload] */

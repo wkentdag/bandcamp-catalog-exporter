@@ -109,8 +109,11 @@ li {
   padding-top: 24px;
 }
 
-.export-controls .toolbar {
-  margin-top: 12px;
+progress {
+  display: block;
+  width: 100%;
+  margin-top: 24px;
+  accent-color: #00677a;
 }
 
 #csv-result button {

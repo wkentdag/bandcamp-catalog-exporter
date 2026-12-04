@@ -1,37 +1,36 @@
 // @ts-check
 
-import { getToolsTabs, readTools, readExistingBatch, generateBatch } from "./browser.js";
-import { parseArtist, parseRelease, parseCodeExport, fetchBandcampText, isBandcampUrl } from "./bandcamp-data.js";
+import { getToolsTabs, readTools, readExistingBatch } from "./browser.js";
+import { parseArtist, checkBatchOwner, fetchBandcampText, isBandcampUrl } from "./bandcamp-data.js";
 import { downloadCatalogCsv } from "./csv.js";
+import { exportCatalog } from "./catalog.js";
 
-/** @typedef {import('./bandcamp-data.js').Artist} Artist */
-/** @typedef {import('./bandcamp-data.js').Batch} Batch */
-/** @typedef {import('./bandcamp-data.js').ToolsSnapshot} ToolsSnapshot */
 /** @typedef {import('./csv.js').ExportRow} ExportRow */
+/** @typedef {import('./catalog.js').ExportContext} ExportContext */
+/** @typedef {import('./catalog.js').CatalogRun} CatalogRun */
 
 const tabs = /** @type {HTMLSelectElement} */ (document.getElementById("tools-tab"));
 const picker = /** @type {HTMLElement} */ (document.getElementById("tab-picker"));
 const scan = /** @type {HTMLButtonElement} */ (document.getElementById("scan"));
 const account = /** @type {HTMLElement} */ (document.getElementById("account"));
 const status = /** @type {HTMLElement} */ (document.getElementById("status"));
-const releasePicker = /** @type {HTMLSelectElement} */ (document.getElementById("release"));
 const generate = /** @type {HTMLButtonElement} */ (document.getElementById("generate"));
 const exportStatus = /** @type {HTMLElement} */ (document.getElementById("export-status"));
 const csvResult = /** @type {HTMLElement} */ (document.getElementById("csv-result"));
 const download = /** @type {HTMLButtonElement} */ (document.getElementById("download"));
+const progress = /** @type {HTMLProgressElement} */ (document.getElementById("export-progress"));
 
-/** @type {{ tabId: number, artist: Artist, snapshot: ToolsSnapshot } | null} */
+/** @type {ExportContext | null} */
 let current = null;
-/** @type {ExportRow | null} */
-let exportRow = null;
+/** @type {ExportRow[]} */
+let exportRows = [];
 let busy = false;
 let generationAttempted = false;
 
 function updateControls() {
   scan.disabled = busy;
   tabs.disabled = busy;
-  releasePicker.disabled = busy || generationAttempted;
-  generate.disabled = busy || generationAttempted || !current || !releasePicker.value ||
+  generate.disabled = busy || generationAttempted || !current?.snapshot.releases.length ||
     (current.snapshot.balance ?? 0) < 100;
 }
 
@@ -55,18 +54,6 @@ function setText(id, text) {
   if (element) element.textContent = text;
 }
 
-/** @param {Batch} batch @param {Artist} owner */
-function checkBatchOwner(batch, owner) {
-  if (batch.bandId !== owner.id || new URL(batch.releaseUrl).origin !== owner.origin) {
-    throw new Error("This batch does not match the artist account. Label accounts are not verified yet.");
-  }
-  const url = new URL(batch.exportUrl);
-  if (url.origin !== "https://bandcamp.com" || url.pathname !== "/download_codes.csv" ||
-      url.searchParams.get("band_id") !== owner.id || url.searchParams.get("id") !== batch.batchId) {
-    throw new Error("The batch export URL does not match the account and batch.");
-  }
-}
-
 /** @param {number} tabId */
 async function readAccount(tabId) {
   const result = await readTools(tabId);
@@ -77,23 +64,27 @@ async function readAccount(tabId) {
   const owner = parseArtist(await fetchBandcampText(`${origin.origin}/`), origin.origin);
   if (result.batchCount) checkBatchOwner(await readExistingBatch(tabId), owner);
   current = { tabId, artist: owner, snapshot: result };
+  renderAccount(current);
+}
+
+/** @param {ExportContext} context */
+function renderAccount(context) {
+  const { artist: owner, snapshot: result } = context;
   setText("artist-name", owner.name);
   const balance = result.balance === null ? "Code allowance unavailable" : `${result.balance.toLocaleString()} codes remaining`;
   setText("catalog-summary", `${balance} · ${result.releases.length} ${result.releases.length === 1 ? "release" : "releases"}`);
 
   const list = document.getElementById("release-list");
   list?.replaceChildren();
-  releasePicker.replaceChildren(new Option("Choose a release", ""));
   for (const release of result.releases) {
     const item = document.createElement("li");
     const title = document.createElement("span");
     title.textContent = release.title;
     const type = document.createElement("span");
-    type.className = "muted";
+    type.className = "muted release-state";
     type.textContent = release.type === "album" ? "Album" : "Track";
     item.append(title, type);
     list?.append(item);
-    releasePicker.add(new Option(release.title, release.id));
   }
   const unsupported = document.getElementById("unsupported-list");
   if (unsupported) {
@@ -135,40 +126,66 @@ async function scanCatalog() {
   }
 }
 
-async function exportRelease() {
+/** @param {CatalogRun} run */
+function renderProgress(run) {
+  const completed = run.releases.filter((item) => item.status === "complete").length;
+  progress.hidden = false;
+  progress.max = run.releases.length;
+  progress.value = completed;
+  const states = {
+    pending: run.status === "failed" ? "Not processed" : "Queued",
+    generating: "Generating…", reading: "Reading…", complete: "Done", error: "Failed",
+  };
+  const items = document.querySelectorAll("#release-list li");
+  run.releases.forEach((item, index) => {
+    const state = items[index]?.querySelector(".release-state");
+    if (state) {
+      state.textContent = states[item.status];
+      state.classList.toggle("error", item.status === "error");
+    }
+  });
+  const balance = run.balance === null ? "Code allowance unavailable" : `${run.balance.toLocaleString()} codes remaining`;
+  setText("catalog-summary", `${balance} · ${run.releases.length} releases`);
+  if (run.status === "complete") {
+    exportRows = run.releases.flatMap((item) => item.row ? [item.row] : []);
+    setText("csv-ready", `${run.artist.name} · ${exportRows.length} codes ready to download.`);
+    csvResult.hidden = false;
+    exportMessage(`${completed} of ${run.releases.length} releases complete. CSV ready.`);
+  } else if (run.status === "failed") {
+    exportMessage(`Stopped after ${completed} of ${run.releases.length} releases. ${run.error}`, true);
+  } else {
+    const active = run.releases.find((item) => item.status === "generating" || item.status === "reading");
+    exportMessage(`${completed} of ${run.releases.length} releases complete.${active ? ` ${states[active.status]} ${active.release.title}` : ""}`);
+  }
+}
+
+async function startCatalogExport() {
   const context = current;
-  const release = context?.snapshot.releases.find((item) => item.id === releasePicker.value);
-  if (busy || generationAttempted || !context || !release) return;
+  if (busy || generationAttempted || !context) return;
   busy = true;
   updateControls();
-  const groupName = `catalog-export-${Date.now()}-${crypto.randomUUID().slice(0, 8)}`;
-  exportMessage(`Generating 100 codes for ${release.title}…`);
+  exportMessage("Checking the catalog and allowance…");
   try {
     const before = await readTools(context.tabId);
     if (before.origin !== context.artist.origin) throw new Error("The account changed. Scan the catalog again.");
-    if ((before.balance ?? 0) < 100) throw new Error("At least 100 available codes are required.");
-    generationAttempted = true;
-    const result = await generateBatch(context.tabId, {
-      origin: context.artist.origin, releaseId: release.id, groupName,
-    });
-    checkBatchOwner(result.batch, context.artist);
-    context.snapshot.balance = result.balance;
-    const balance = result.balance === null ? "Code allowance unavailable" : `${result.balance.toLocaleString()} codes remaining`;
-    setText("catalog-summary", `${balance} · ${context.snapshot.releases.length} releases`);
-    exportMessage("Reading the new batch…");
-    const metadata = parseRelease(await fetchBandcampText(result.batch.releaseUrl), release.id, context.artist.origin);
-    const codes = parseCodeExport(await fetchBandcampText(result.batch.exportUrl));
-    if (new URL(codes.redemptionUrl).origin !== context.artist.origin) {
-      throw new Error("The redemption URL does not match the artist account.");
+    context.snapshot = before;
+    renderAccount(context);
+    const count = before.releases.length;
+    if (!count) throw new Error("No releases are available to export.");
+    const required = count * 100;
+    if (before.balance === null) throw new Error("The code allowance could not be read. Scan the catalog again.");
+    if (before.balance < required) {
+      throw new Error(`This export requires ${required.toLocaleString()} codes; ${before.balance.toLocaleString()} are available.`);
     }
-    exportRow = { ...metadata, code: codes.codes[0], redemptionUrl: codes.redemptionUrl };
-    setText("csv-ready", `${metadata.artistName} — ${metadata.releaseName}. One code is ready to download.`);
-    csvResult.hidden = false;
-    exportMessage("CSV ready. Download it before closing this tab.");
+    if (!window.confirm(`Generate 100 new codes for each of ${count} ${count === 1 ? "release" : "releases"}?\n\nThis uses ${required.toLocaleString()} Bandcamp codes. Continue?`)) {
+      exportMessage("");
+      return;
+    }
+    generationAttempted = true;
+    const run = await exportCatalog(context, renderProgress);
+    context.snapshot.balance = run.balance;
   } catch (error) {
-    const detail = error instanceof Error ? error.message : "Could not export the release.";
-    exportMessage(generationAttempted
-      ? `${detail} Check Bandcamp for batch “${groupName}” before trying again.` : detail, true);
+    exportMessage(error instanceof Error ? error.message : "Could not export the catalog.", true);
   } finally {
     busy = false;
     updateControls();
@@ -177,9 +194,8 @@ async function exportRelease() {
 
 scan.addEventListener("click", scanCatalog);
 tabs.addEventListener("change", scanCatalog);
-releasePicker.addEventListener("change", updateControls);
-generate.addEventListener("click", exportRelease);
+generate.addEventListener("click", startCatalogExport);
 download.addEventListener("click", () => {
-  if (exportRow) downloadCatalogCsv([exportRow]);
+  if (exportRows.length) downloadCatalogCsv(exportRows);
 });
 scanCatalog();

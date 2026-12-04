@@ -24,15 +24,12 @@
         <p id="catalog-summary" class="muted"></p>
         <ul id="release-list" aria-label="Releases"></ul>
         <ul id="unsupported-list" hidden></ul>
-        <section class="export-controls" aria-label="Export one release">
-          <label for="release">Export one release</label>
-          <div class="toolbar">
-            <select id="release"><option value="">Choose a release</option></select>
-            <button id="generate" type="button" disabled>Generate 100 codes</button>
-          </div>
-          <p class="muted">Uses 100 Bandcamp codes. The CSV contains one code.</p>
+        <section class="export-controls" aria-label="Export catalog">
+          <button id="generate" type="button" disabled>Generate catalog codes</button>
+          <p class="muted">Uses 100 new codes per release. Keep this tab open until the CSV is ready.</p>
         </section>
       </section>
+      <progress id="export-progress" value="0" max="1" aria-label="Completed releases" hidden></progress>
       <p id="export-status" role="status" aria-live="polite" hidden></p>
       <div id="csv-result" hidden>
         <p id="csv-ready"></p>
