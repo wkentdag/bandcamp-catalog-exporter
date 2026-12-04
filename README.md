@@ -7,7 +7,7 @@ Quickly export your Bandcamp catalog by generating a spreadsheet with download c
 
 ## Install
 
-1. Scroll to the top of the current page, click the green **Code** button, then **Download ZIP**, or [click here](https://github.com/wkentdag/bandcamp-catalog-exporter/archive/refs/heads/main.zip).
+1. Download the source code: scroll to the top of the current page, click the green **Code** button, then **Download ZIP**, or [click here](https://github.com/wkentdag/bandcamp-catalog-exporter/archive/refs/heads/main.zip).
 1. Unzip the downloaded folder and keep it on your computer.
 1. In Google Chrome, enter [chrome://extensions](chrome://extensions) in the address bar.
 1. Turn on **Developer mode**, then click **Load unpacked**.
@@ -32,3 +32,7 @@ Quickly export your Bandcamp catalog by generating a spreadsheet with download c
 ## License
 
 This project uses the [MIT License](LICENSE).
+
+## UI Demo
+
+![Demo of the Bandcamp Catalog Exporter](assets/bce-demo.gif)
