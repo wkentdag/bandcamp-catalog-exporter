@@ -913,7 +913,6 @@ async function startCatalogExport() {
     if (before.balance !== null && before.balance < required) {
       throw new Error(`This export requires ${required.toLocaleString()} codes; ${before.balance.toLocaleString()} are available.`);
     }
-    let unverified = 0;
     for (const release of releases) {
       const code = values[release.id];
       if (!code) continue;
@@ -924,16 +923,11 @@ async function startCatalogExport() {
       if (check.status === "redeemed" || check.status === "not-found") {
         throw new Error(`${release.title}: ${check.message}`);
       }
-      if (check.status === "unverified") unverified++;
     }
-    const allowanceNote = required > 0 && before.balance === null
-      ? "\n\nThe allowance could not be read. Confirm that you checked Bandcamp and have enough codes before continuing." : "";
-    const suppliedNote = summary.supplied
-      ? `\n\nUse ${summary.supplied} existing ${summary.supplied === 1 ? "code" : "codes"}. Confirm these codes have not already been assigned to another recipient.${unverified ? ` ${unverified} could not be verified against Bandcamp. Confirm they are unused and belong to the selected releases.` : " They were found in Bandcamp's unredeemed-code exports."}` : "";
     const action = required > 0
       ? `Export ${count} selected ${count === 1 ? "release" : "releases"} using ${required.toLocaleString()} new Bandcamp codes?`
       : `Export ${count} selected ${count === 1 ? "release" : "releases"} using supplied codes? No new codes will be generated.`;
-    if (!window.confirm(`${action}${suppliedNote}${allowanceNote}\n\nContinue?`)) {
+    if (!window.confirm(action)) {
       exportMessage("");
       return;
     }
@@ -985,7 +979,9 @@ retryDetails.addEventListener("click", () => {
   if (current && !busy && !detailsLoading && !generationAttempted) loadAccountDetails(current, null, true);
 });
 download.addEventListener("click", () => {
-  if (exportRows.length) downloadCatalogCsv(exportRows);
+  if (!currentRun || !exportRows.length) return;
+  const [date, time] = currentRun.startedAt.slice(0, 19).split("T");
+  downloadCatalogCsv(exportRows, `bandcamp-catalog-${date}-${time.replaceAll(":", "")}.csv`);
 });
 initializeDebugPane();
 initializeDeveloperPane();

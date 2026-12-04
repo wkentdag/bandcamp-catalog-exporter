@@ -17,12 +17,12 @@ export function createCatalogCsv(rows) {
   return `\uFEFF${lines.join("\r\n")}\r\n`;
 }
 
-/** @param {ExportRow[]} rows @returns {void} */
-export function downloadCatalogCsv(rows) {
+/** @param {ExportRow[]} rows @param {string} filename @returns {void} */
+export function downloadCatalogCsv(rows, filename) {
   const url = URL.createObjectURL(new Blob([createCatalogCsv(rows)], { type: "text/csv;charset=utf-8" }));
   const anchor = document.createElement("a");
   anchor.href = url;
-  anchor.download = "bandcamp-catalog.csv";
+  anchor.download = filename;
   document.body.append(anchor);
   anchor.click();
   anchor.remove();
