@@ -26,6 +26,8 @@ const csvResult = /** @type {HTMLElement} */ (document.getElementById("csv-resul
 const download = /** @type {HTMLButtonElement} */ (document.getElementById("download"));
 const progress = /** @type {HTMLProgressElement} */ (document.getElementById("export-progress"));
 const selectAll = /** @type {HTMLButtonElement} */ (document.getElementById("select-all"));
+const fillExisting = /** @type {HTMLButtonElement} */ (document.getElementById("fill-existing"));
+const fillStatus = /** @type {HTMLElement} */ (document.getElementById("fill-status"));
 const allowanceWarning = /** @type {HTMLElement} */ (document.getElementById("allowance-warning"));
 const recovery = /** @type {HTMLElement} */ (document.getElementById("download-recovery"));
 const retryDownload = /** @type {HTMLButtonElement} */ (document.getElementById("retry-download"));
@@ -85,6 +87,70 @@ function invalidExistingCode(id) {
   return status === "redeemed" || status === "not-found";
 }
 
+/** @param {ExportContext} context @param {import('./bandcamp-data.js').Release} release */
+function canFillExisting(context, release) {
+  return release.type === "album" && !suppliedCodes.has(release.id) &&
+    releaseBatches(context.snapshot, release).some((batch) => batch.remaining > 0);
+}
+
+/** @param {ExportContext} context @param {import('./bandcamp-data.js').Release} release @param {import('./bandcamp-data.js').ToolsSnapshot} snapshot @param {Set<string>} excluded */
+async function fillExistingCode(context, release, snapshot, excluded) {
+  const code = await chooseExistingCode(context, release, snapshot, excluded);
+  suppliedCodes.set(release.id, code);
+  excluded.add(code.toLowerCase());
+  manualCodeIds.add(release.id);
+  codeReadErrors.delete(release.id);
+  codeChecks.set(release.id, { code, status: "unredeemed", message: "Not redeemed on Bandcamp" });
+  logDebug(`Selected an unredeemed code for ${release.id}. No codes generated.`);
+}
+
+/** @param {string} message */
+function showFillStatus(message) {
+  fillStatus.textContent = message;
+  fillStatus.hidden = !message;
+}
+
+async function fillExistingCodes() {
+  const context = current;
+  if (!context?.artist.id || fillExisting.disabled) return;
+  const albums = context.snapshot.releases.filter((release) => canFillExisting(context, release));
+  if (!albums.length) return;
+  busy = true;
+  updateControls();
+  showFillStatus("Checking existing codes on Bandcamp…");
+  try {
+    const snapshot = await readTools(context.tabId);
+    if (snapshot.origin !== context.artist.origin) throw new Error("The account changed. Scan the catalog again.");
+    context.snapshot.batches = snapshot.batches;
+    context.snapshot.balance = snapshot.balance;
+    const availableIds = new Set(snapshot.releases.map((release) => release.id));
+    const excluded = new Set([...suppliedCodes.values()].map((code) => code.toLowerCase()));
+    let filled = 0;
+    let failed = 0;
+    // The Tools tab can have only one batch menu open at a time.
+    for (const [index, release] of albums.entries()) {
+      showFillStatus(`Checking album ${index + 1} of ${albums.length}…`);
+      try {
+        if (!availableIds.has(release.id)) throw new Error("The album is no longer available on the Tools page.");
+        await fillExistingCode(context, release, snapshot, excluded);
+        filled++;
+      } catch (error) {
+        logDebugError(`Could not fill an existing code for ${release.id}.`, error);
+        codeReadErrors.set(release.id, "Could not fill a code. Retry or enter a code manually.");
+        failed++;
+      }
+    }
+    showFillStatus(`Filled codes for ${filled} of ${albums.length} ${albums.length === 1 ? "album" : "albums"}.${failed ? " Review the albums that need a code." : ""}`);
+  } catch (error) {
+    logDebugError("Could not check existing codes.", error);
+    showFillStatus(error instanceof Error ? error.message : "Could not check existing codes.");
+  } finally {
+    busy = false;
+    if (current === context) renderAccount(context, false);
+    else updateControls();
+  }
+}
+
 /** @param {import('./bandcamp-data.js').Release} release */
 async function useExistingCode(release) {
   const context = current;
@@ -100,12 +166,7 @@ async function useExistingCode(release) {
     context.snapshot.batches = snapshot.batches;
     context.snapshot.balance = snapshot.balance;
     const excluded = new Set([...suppliedCodes.values()].map((code) => code.toLowerCase()));
-    const code = await chooseExistingCode(context, release, snapshot, excluded);
-    if (current !== context) return;
-    suppliedCodes.set(release.id, code);
-    manualCodeIds.add(release.id);
-    codeChecks.set(release.id, { code, status: "unredeemed", message: "Not redeemed on Bandcamp" });
-    logDebug(`Selected an unredeemed code for ${release.id}. No codes generated.`);
+    await fillExistingCode(context, release, snapshot, excluded);
   } catch (error) {
     logDebugError(`Could not read an existing code for ${release.id}.`, error);
     codeReadErrors.set(release.id, "Could not read the code CSV. Retry or enter a code manually.");
@@ -229,6 +290,10 @@ function updateControls() {
   generate.textContent = summary.supplied > 0 && summary.required === 0 ? "Export CSV" : "Export selected";
   generate.hidden = generationAttempted;
   selectAll.disabled = locked || generationAttempted || !current?.snapshot.releases.length;
+  const context = current;
+  fillExisting.hidden = generationAttempted;
+  fillExisting.disabled = locked || generationAttempted || !context?.artist.id ||
+    !context.snapshot.releases.some((release) => canFillExisting(context, release));
   for (const input of document.querySelectorAll('#release-list input')) {
     if (input instanceof HTMLInputElement) input.disabled = locked || generationAttempted;
   }
@@ -586,6 +651,7 @@ function renderAccount(context, resetSelection = true) {
 }
 
 async function scanCatalog() {
+  showFillStatus("");
   busy = true;
   manualCodeIds.clear();
   current = null;
@@ -700,6 +766,7 @@ async function retrySavedDownload() {
 
 /** @param {CatalogRun} saved */
 function showSavedRun(saved) {
+  showFillStatus("");
   generationAttempted = true;
   currentRun = saved;
   codesOrigin = saved.artist.origin;
@@ -903,6 +970,7 @@ selectAll.addEventListener("click", () => {
   renderAccount(current, false);
 });
 generate.addEventListener("click", startCatalogExport);
+fillExisting.addEventListener("click", fillExistingCodes);
 retryDownload.addEventListener("click", retrySavedDownload);
 stopExport.addEventListener("click", () => {
   if (!runOperation) return;

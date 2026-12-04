@@ -25,9 +25,11 @@
         <p id="catalog-summary" class="muted"></p>
         <div class="toolbar catalog-toolbar">
           <button id="select-all" class="text-button" type="button">Select all</button>
+          <button id="fill-existing" class="text-button" type="button">Fill existing codes</button>
           <span id="details-status" class="muted" role="status" hidden></span>
           <button id="retry-details" class="text-button" type="button" hidden>Retry details</button>
         </div>
+        <p id="fill-status" class="muted" role="status" hidden></p>
         <ul id="release-list" aria-label="Releases"></ul>
         <ul id="unsupported-list" hidden></ul>
         <p id="allowance-warning" role="status" aria-live="polite" hidden></p>
@@ -57,7 +59,7 @@
       </div>
       <div class="panel-toggles">
         <label class="panel-toggle"><input id="debug-enabled" type="checkbox" aria-controls="debug-pane" /> Show debug logs</label>
-        <label class="panel-toggle"><input id="developer-enabled" type="checkbox" aria-controls="developer-pane" /> Enable developer mode</label>
+        <label class="panel-toggle"><input id="developer-enabled" type="checkbox" aria-controls="developer-pane" /> Show developer options</label>
       </div>
     </main>
     <section id="debug-pane" class="auxiliary-pane" aria-labelledby="debug-title" hidden>
@@ -72,7 +74,7 @@
       <pre id="debug-log" tabindex="0" aria-label="Debug logs"></pre>
     </section>
     <section id="developer-pane" class="auxiliary-pane" aria-labelledby="developer-title" hidden>
-      <h2 id="developer-title">Developer mode</h2>
+      <h2 id="developer-title">Developer options</h2>
       <div class="toolbar">
         <button id="clear-metadata" type="button">Clear metadata cache</button>
         <label class="panel-toggle"><input id="disable-metadata" type="checkbox" aria-describedby="cache-help" /> Disable metadata cache</label>
