@@ -108,20 +108,27 @@ export function exportCatalog(context, onProgress, control = {}) {
     if (!context.snapshot.releases.length) throw new Error("No releases are available to export.");
     const summary = summarizeCodes(context.snapshot.releases, context.suppliedCodes || {});
     if (summary.error) throw new Error(summary.error);
-    const id = `${Date.now()}-${crypto.randomUUID().slice(0, 8)}`;
-    const now = new Date().toISOString();
+    const timestamp = Date.now();
+    const suffix = crypto.randomUUID().slice(0, 8);
+    const id = `${timestamp}-${suffix}`;
+    const now = new Date(timestamp).toISOString();
     /** @type {CatalogRun} */
     const run = {
       id, artist: context.artist, tabId: context.tabId,
       startedAt: now, updatedAt: now, status: "running",
       balance: context.snapshot.balance, error: null,
       allowUnknownBalance: context.allowUnknownBalance === true,
-      releases: context.snapshot.releases.map((release) => ({
-        release: { ...release }, groupName: `catalog-export-${id}-${release.id}`,
-        suppliedCode: (context.suppliedCodes?.[release.id] || "").trim() || null,
-        generationAttempted: false, generationDispatched: false,
-        status: "pending", batch: null, metadata: null, row: null, error: null,
-      })),
+      releases: context.snapshot.releases.map((release, index) => {
+        // The group name has second precision, so give each release its own second.
+        const [date, time] = new Date(timestamp + index * 1000).toISOString().slice(0, 19).split("T");
+        return {
+          release: { ...release },
+          groupName: `catalog-export-${date}-${time.replaceAll(":", "")}-${suffix}`,
+          suppliedCode: (context.suppliedCodes?.[release.id] || "").trim() || null,
+          generationAttempted: false, generationDispatched: false,
+          status: "pending", batch: null, metadata: null, row: null, error: null,
+        };
+      }),
     };
     await saveExportRun(run, true);
     return processRun(run, onProgress, control);
@@ -176,6 +183,7 @@ async function processRun(run, onProgress, control, resuming = false) {
         const matches = inventory.batches.filter((batch) => batch.name === item.groupName);
         if (matches.length > 1) throw new Error(`More than one batch matches “${item.groupName}”. Check the Tools page.`);
         if (matches.length) {
+          if (!uncertainGeneration(item)) throw new Error(`A batch named “${item.groupName}” already exists. Start a new export to generate a new batch.`);
           item.batch = await readCodeBatch(run.tabId, matches[0]);
           checkBatchOwner(item.batch, run.artist);
           item.status = "reading";
