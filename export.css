@@ -26,7 +26,7 @@ main {
 }
 
 h1 {
-  margin: 0 0 24px;
+  margin: 0;
   font-size: 24px;
   line-height: 1.3;
 }
@@ -40,8 +40,12 @@ h2 {
   margin: 32px 0 8px;
 }
 
-h3 {
-  margin: 24px 0 12px;
+header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
 }
 
 .toolbar {
@@ -95,13 +99,22 @@ li {
   overflow-wrap: anywhere;
 }
 
-.checks {
-  border-top: 1px solid #dce3e5;
-  margin-top: 24px;
+.muted {
+  color: #526770;
 }
 
-.checks button {
-  margin-top: 12px;
+#release-list {
+  list-style: none;
+  padding: 0;
+  margin: 24px 0 0;
+}
+
+#release-list li {
+  display: flex;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 12px 0;
+  border-bottom: 1px solid #e8edef;
 }
 
 .error {

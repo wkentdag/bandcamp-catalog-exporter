@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "Bandcamp Catalog Exporter",
-  "description": "Read your Bandcamp artist catalog and check access to download codes.",
-  "version": "0.2.0",
+  "description": "Scan your Bandcamp artist catalog and code allowance.",
+  "version": "0.0.2",
   "action": {
     "default_title": "Open Bandcamp Catalog Exporter"
   },

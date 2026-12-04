@@ -31,7 +31,7 @@ async function sendCommand(tabId, command, payload = {}) {
       source: "bandcamp-catalog-exporter", command, ...payload,
     });
   } catch {
-    throw new Error("Reload the Bandcamp Tools tab, then read the account again.");
+    throw new Error("Reload your Bandcamp Tools tab, then click Scan catalog.");
   }
   if (!response?.ok) throw new Error(response?.error || "Bandcamp page check failed.");
   return response.data;
