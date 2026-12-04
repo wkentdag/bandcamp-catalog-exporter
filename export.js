@@ -1,9 +1,13 @@
 // @ts-check
 
-import { getToolsTabs, readTools, readExistingBatch } from "./browser.js";
-import { parseArtist, checkBatchOwner, fetchBandcampText, isBandcampUrl } from "./bandcamp-data.js";
+import { getExtensionVersion, getToolsTabs, readTools, readExistingBatch, loadExportRun, loadMetadataCache, saveMetadataCache } from "./browser.js";
+import { parseArtist, checkBatchOwner, fetchBandcampText, isBandcampUrl, summarizeCodes } from "./bandcamp-data.js";
 import { downloadCatalogCsv } from "./csv.js";
-import { exportCatalog } from "./catalog.js";
+import { exportCatalog, retryableDownload, retryBatchDownload } from "./catalog.js";
+import { discoverReleases } from "./discovery.js";
+import { cacheRunMetadata, needsReleaseDetails, withMetadata } from "./metadata.js";
+import { logDebug, logDebugError, getDebugLog, subscribeDebugLog, clearDebugLog } from "./debug.js";
+import { readArtistJson } from "./metadata-api.js";
 
 /** @typedef {import('./csv.js').ExportRow} ExportRow */
 /** @typedef {import('./catalog.js').ExportContext} ExportContext */
@@ -19,23 +23,136 @@ const exportStatus = /** @type {HTMLElement} */ (document.getElementById("export
 const csvResult = /** @type {HTMLElement} */ (document.getElementById("csv-result"));
 const download = /** @type {HTMLButtonElement} */ (document.getElementById("download"));
 const progress = /** @type {HTMLProgressElement} */ (document.getElementById("export-progress"));
+const selectAll = /** @type {HTMLButtonElement} */ (document.getElementById("select-all"));
+const allowanceWarning = /** @type {HTMLElement} */ (document.getElementById("allowance-warning"));
+const recovery = /** @type {HTMLElement} */ (document.getElementById("download-recovery"));
+const retryDownload = /** @type {HTMLButtonElement} */ (document.getElementById("retry-download"));
+const originalBatch = /** @type {HTMLAnchorElement} */ (document.getElementById("original-batch"));
+const codeWarning = /** @type {HTMLElement} */ (document.getElementById("code-warning"));
+const retryDetails = /** @type {HTMLButtonElement} */ (document.getElementById("retry-details"));
+const detailsStatus = /** @type {HTMLElement} */ (document.getElementById("details-status"));
 
 /** @type {ExportContext | null} */
 let current = null;
 /** @type {ExportRow[]} */
 let exportRows = [];
+/** @type {CatalogRun | null} */
+let currentRun = null;
 let busy = false;
+let loadingSavedRun = true;
 let generationAttempted = false;
+/** @type {Set<string>} */
+let selectedIds = new Set();
+/** @type {Set<string>} */
+let reviewedIds = new Set();
+/** @type {Map<string, string>} */
+let suppliedCodes = new Map();
+let codesOrigin = "";
+let detailsLoading = false;
+let detailsStartedAt = 0;
+
+function initializeDebugPane() {
+  const enabled = /** @type {HTMLInputElement} */ (document.getElementById("debug-enabled"));
+  const pane = /** @type {HTMLElement} */ (document.getElementById("debug-pane"));
+  const output = /** @type {HTMLElement} */ (document.getElementById("debug-log"));
+  const copy = /** @type {HTMLButtonElement} */ (document.getElementById("copy-debug"));
+  const version = getExtensionVersion();
+  setText("extension-version", `v${version}`);
+
+  function render() {
+    if (pane.hidden) return;
+    const atBottom = output.scrollHeight - output.scrollTop - output.clientHeight < 24;
+    output.textContent = getDebugLog() || "No logs yet.";
+    if (atBottom) output.scrollTop = output.scrollHeight;
+  }
+  subscribeDebugLog(render);
+  enabled.addEventListener("change", () => {
+    pane.hidden = !enabled.checked;
+    render();
+  });
+  copy.addEventListener("click", async () => {
+    try {
+      await navigator.clipboard.writeText(`Bandcamp Catalog Exporter v${version}\n\n${getDebugLog()}`);
+      copy.textContent = "Copied";
+    } catch (error) {
+      logDebugError("Could not copy debug logs. Select the log text to copy it manually.", error);
+      copy.textContent = "Copy failed";
+    }
+    setTimeout(() => { copy.textContent = "Copy logs"; }, 2000);
+  });
+  document.getElementById("clear-debug")?.addEventListener("click", clearDebugLog);
+  window.addEventListener("error", (event) => logDebugError("Unhandled page error.", event.error || event.message));
+  window.addEventListener("unhandledrejection", (event) => logDebugError("Unhandled asynchronous error.", event.reason));
+  logDebug(`Bandcamp Catalog Exporter v${version} opened. Logs are limited to the latest 500 entries in this tab.`);
+  logDebug("Metadata source: direct JSON endpoints first; HTML is a fallback.");
+}
+
+/** @returns {Record<string, string>} */
+function suppliedRecord() {
+  return Object.fromEntries(suppliedCodes);
+}
 
 function updateControls() {
-  scan.disabled = busy;
-  tabs.disabled = busy;
-  generate.disabled = busy || generationAttempted || !current?.snapshot.releases.length ||
-    (current.snapshot.balance ?? 0) < 100;
+  scan.disabled = busy || loadingSavedRun;
+  tabs.disabled = busy || loadingSavedRun;
+  retryDownload.disabled = busy || loadingSavedRun;
+  retryDetails.disabled = busy || loadingSavedRun || detailsLoading;
+  const missingDetails = current?.snapshot.releases.some((release) => release.issue || needsReleaseDetails(release));
+  retryDetails.hidden = generationAttempted || detailsLoading || !missingDetails;
+  detailsStatus.hidden = generationAttempted || !current || (!detailsLoading && !missingDetails);
+  detailsStatus.textContent = detailsLoading
+    ? performance.now() - detailsStartedAt >= 15000 ? "Bandcamp is slow. Still loading release details…" : "Loading release details…"
+    : "Some release details are unavailable.";
+  if (!generationAttempted) {
+    for (const release of current?.snapshot.releases || []) {
+      const state = document.querySelector(`[data-release-id="${release.id}"] .release-state`);
+      const visibility = release.visibility === "private" ? "Private" : release.visibility === "preorder" ? "Preorder"
+        : !detailsLoading && release.visibility !== "public" ? "Details unavailable" : "";
+      if (state) state.textContent = `${release.type === "album" ? "Album" : "Track"}${visibility ? ` · ${visibility}` : ""}`;
+    }
+  }
+  const selected = current?.snapshot.releases.filter((release) => selectedIds.has(release.id)) || [];
+  const summary = summarizeCodes(selected, suppliedRecord());
+  const balance = current?.snapshot.balance;
+  generate.disabled = busy || loadingSavedRun || generationAttempted || !current?.artist.id || !selected.length || !!summary.error ||
+    (balance != null && balance < summary.required);
+  generate.textContent = summary.supplied > 0 && summary.required === 0 ? "Export CSV" : "Export selected";
+  selectAll.disabled = busy || loadingSavedRun || generationAttempted || !current?.snapshot.releases.length;
+  for (const input of document.querySelectorAll('#release-list input')) {
+    if (input instanceof HTMLInputElement) input.disabled = busy || loadingSavedRun || generationAttempted;
+  }
+}
+
+function updateSelection() {
+  if (!current) return;
+  const { releases, balance } = current.snapshot;
+  const selected = releases.filter((release) => selectedIds.has(release.id));
+  const count = selected.length;
+  const summary = summarizeCodes(selected, suppliedRecord());
+  const required = summary.required;
+  const available = balance === null ? "allowance unavailable" : `${balance.toLocaleString()} available`;
+  setText("catalog-summary", `${count} of ${releases.length} selected · ${required.toLocaleString()} codes required · ${available}`);
+  selectAll.textContent = releases.length > 0 && count === releases.length ? "Deselect all" : "Select all";
+  const insufficient = balance !== null && balance < required;
+  allowanceWarning.hidden = generationAttempted || required === 0 || (!insufficient && balance !== null);
+  allowanceWarning.classList.toggle("error", insufficient);
+  allowanceWarning.textContent = insufficient
+    ? "Not enough codes. Select fewer releases or add codes on Bandcamp."
+    : "Check your Bandcamp allowance before starting this export.";
+  codeWarning.hidden = generationAttempted || !summary.error;
+  codeWarning.textContent = summary.error || "";
+  for (const input of document.querySelectorAll("input[data-code-id]")) {
+    const id = input.getAttribute("data-code-id") || "";
+    input.setAttribute("aria-invalid", String(summary.invalidIds.includes(id) || summary.duplicateIds.includes(id)));
+    const state = document.getElementById(`code-state-${id}`);
+    if (state) state.hidden = !suppliedCodes.get(id);
+  }
+  updateControls();
 }
 
 /** @param {string} text @param {boolean} [error] */
 function exportMessage(text, error = false) {
+  if (text && text !== exportStatus.textContent) logDebug(text, error ? "error" : "info");
   exportStatus.textContent = text;
   exportStatus.hidden = !text;
   exportStatus.classList.toggle("error", error);
@@ -43,6 +160,7 @@ function exportMessage(text, error = false) {
 
 /** @param {string} text @param {boolean} [error] */
 function message(text, error = false) {
+  if (text && text !== status.textContent) logDebug(text, error ? "error" : "info");
   status.textContent = text;
   status.hidden = !text;
   status.classList.toggle("error", error);
@@ -56,34 +174,207 @@ function setText(id, text) {
 
 /** @param {number} tabId */
 async function readAccount(tabId) {
+  message("Waiting for Bandcamp Tools to finish loading…");
   const result = await readTools(tabId);
   const origin = new URL(result.origin);
   if (!isBandcampUrl(origin) || origin.hostname === "bandcamp.com" || origin.origin !== result.origin) {
     throw new Error("Open your artist's Bandcamp Tools page.");
   }
-  const owner = parseArtist(await fetchBandcampText(`${origin.origin}/`), origin.origin);
-  if (result.batchCount) checkBatchOwner(await readExistingBatch(tabId), owner);
-  current = { tabId, artist: owner, snapshot: result };
+  if (codesOrigin !== origin.origin) {
+    suppliedCodes = new Map();
+    codesOrigin = origin.origin;
+  }
+  const batch = result.batchCount ? await readExistingBatch(tabId) : null;
+  const cached = await loadMetadataCache(origin.origin, batch?.bandId || "");
+  logDebug(`Tools scan: ${result.releases.length} releases on ${origin.origin}, ${result.balance ?? "unknown"} codes remaining. Metadata cache ${cached ? "found" : "not found"}.`);
+  const owner = cached?.artist || { id: batch?.bandId || "", name: origin.hostname, origin: origin.origin,
+    profileUrl: batch?.releaseUrl || `${origin.origin}/` };
+  if (batch) checkBatchOwner(batch, owner);
+  result.releases = result.releases.map((release) => withMetadata(release, cached?.releases[release.id]));
+  const context = { tabId, artist: owner, snapshot: result };
+  current = context;
   renderAccount(current);
+  message("");
+  // Public metadata is optional for listing the releases already present in Tools.
+  loadAccountDetails(context, batch);
 }
 
-/** @param {ExportContext} context */
-function renderAccount(context) {
+/** @param {ExportContext} context @param {import('./bandcamp-data.js').Batch | null} batch @param {boolean} [retryFailed] */
+async function loadAccountDetails(context, batch, retryFailed = false) {
+  const isCurrent = () => current === context && !generationAttempted;
+  if (!isCurrent()) return;
+  detailsLoading = true;
+  detailsStartedAt = performance.now();
+  const slowNotice = setTimeout(() => {
+    if (isCurrent() && detailsLoading) updateControls();
+  }, 15000);
+  updateControls();
+  try {
+    const cached = await loadMetadataCache(context.artist.origin, context.artist.id);
+    let owner = cached?.artist;
+    if (!owner) {
+      if (context.artist.id) {
+        try {
+          owner = await readArtistJson(context.artist.id, context.artist.origin);
+        } catch (error) {
+          logDebugError("JSON account lookup failed; trying the artist page.", error);
+        }
+      }
+      if (!owner) {
+        const html = await fetchBandcampText(context.artist.profileUrl || `${context.artist.origin}/`);
+        owner = parseArtist(html, context.artist.origin);
+      }
+      if (context.artist.id && owner.id !== context.artist.id) throw new Error("The artist identity changed.");
+      await saveMetadataCache({ artist: { ...owner, profileUrl: context.artist.profileUrl }, releases: {} });
+    }
+    if (batch) checkBatchOwner(batch, owner);
+    if (!isCurrent()) return;
+    context.artist = { ...owner, profileUrl: context.artist.profileUrl };
+    if (!busy) renderAccount(context, false);
+    const targets = retryFailed ? context.snapshot.releases.filter((release) => release.issue || needsReleaseDetails(release)) : context.snapshot.releases;
+    const checked = await discoverReleases(context.artist, targets, (completed, total) => {
+      if (isCurrent() && !busy && total > 4) detailsStatus.textContent = `Loading release details… ${completed} of ${total}`;
+    }, isCurrent, retryFailed);
+    if (!isCurrent()) return;
+    const details = new Map(checked.map((release) => [release.id, release]));
+    const releases = context.snapshot.releases.map((release) => details.get(release.id) || release);
+    context.snapshot.releases = releases;
+    if (!busy) {
+      for (const release of releases) {
+        if (reviewedIds.has(release.id)) continue;
+        if (release.visibility === "public") selectedIds.add(release.id);
+        else selectedIds.delete(release.id);
+      }
+      renderAccount(context, false);
+    }
+  } catch (error) {
+    logDebugError(`Account details failed for ${context.artist.origin}.`, error);
+    if (!isCurrent()) return;
+    context.snapshot.releases = context.snapshot.releases.map((release) => release.visibility && release.visibility !== "unknown"
+      ? release : { ...release, visibility: "unknown", issue: "Details unavailable. Select to include." });
+    if (!busy) {
+      renderAccount(context, false);
+    }
+  } finally {
+    clearTimeout(slowNotice);
+    if (current === context) {
+      detailsLoading = false;
+      updateControls();
+    }
+  }
+}
+
+/** @param {ExportContext} context @param {boolean} [resetSelection] */
+function renderAccount(context, resetSelection = true) {
+  const focused = document.activeElement;
+  const focusId = focused instanceof HTMLInputElement ? focused.getAttribute("data-code-id") : null;
+  const cursor = focused instanceof HTMLInputElement ? focused.selectionStart : null;
+  const disclosures = new Map([...document.querySelectorAll("#release-list details")]
+    .map((element) => [element.getAttribute("data-disclosure"), element instanceof HTMLDetailsElement && element.open]));
   const { artist: owner, snapshot: result } = context;
+  if (resetSelection) {
+    reviewedIds = new Set();
+    selectedIds = generationAttempted && currentRun?.artist.id === owner.id
+      ? new Set(currentRun.releases.map((item) => item.release.id))
+      : new Set(result.releases.filter((release) => release.visibility === "public").map((release) => release.id));
+  }
   setText("artist-name", owner.name);
-  const balance = result.balance === null ? "Code allowance unavailable" : `${result.balance.toLocaleString()} codes remaining`;
-  setText("catalog-summary", `${balance} · ${result.releases.length} ${result.releases.length === 1 ? "release" : "releases"}`);
 
   const list = document.getElementById("release-list");
   list?.replaceChildren();
   for (const release of result.releases) {
     const item = document.createElement("li");
+    item.dataset.releaseId = release.id;
+    const label = document.createElement("label");
+    label.className = "release-choice";
+    const input = document.createElement("input");
+    input.type = "checkbox";
+    input.checked = selectedIds.has(release.id);
+    input.addEventListener("change", () => {
+      reviewedIds.add(release.id);
+      if (input.checked) selectedIds.add(release.id);
+      else selectedIds.delete(release.id);
+      updateSelection();
+    });
     const title = document.createElement("span");
     title.textContent = release.title;
+    label.append(input, title);
     const type = document.createElement("span");
     type.className = "muted release-state";
-    type.textContent = release.type === "album" ? "Album" : "Track";
-    item.append(title, type);
+    const heading = document.createElement("div");
+    heading.className = "release-heading";
+    heading.append(label, type);
+    const details = document.createElement("div");
+    details.className = "release-metadata muted";
+    const description = [];
+    if (release.artistName) description.push(release.artistName);
+    if (release.releaseDate) description.push(release.releaseDate);
+    if (description.length) {
+      const summary = document.createElement("span");
+      summary.textContent = description.join(" · ");
+      details.append(summary);
+    }
+    if (release.url) {
+      const link = document.createElement("a");
+      link.href = release.url;
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      link.textContent = "View release ↗";
+      link.setAttribute("aria-label", `View ${release.title} on Bandcamp`);
+      details.append(link);
+    }
+    if (release.tracklist?.length) {
+      const tracks = document.createElement("details");
+      tracks.className = "tracklist";
+      tracks.dataset.disclosure = `tracks-${release.id}`;
+      tracks.open = disclosures.get(tracks.dataset.disclosure) || false;
+      const summary = document.createElement("summary");
+      summary.textContent = `${release.tracklist.length} ${release.tracklist.length === 1 ? "track" : "tracks"}`;
+      const list = document.createElement("ol");
+      for (const title of release.tracklist) {
+        const track = document.createElement("li");
+        track.textContent = title;
+        list.append(track);
+      }
+      tracks.append(summary, list);
+      details.append(tracks);
+    }
+    details.hidden = !details.childElementCount;
+    const existing = document.createElement("details");
+    existing.className = "existing-code";
+    existing.dataset.disclosure = `code-${release.id}`;
+    existing.open = disclosures.get(existing.dataset.disclosure) ?? !!suppliedCodes.get(release.id);
+    const existingSummary = document.createElement("summary");
+    existingSummary.textContent = "Use existing code";
+    const entry = document.createElement("div");
+    entry.className = "code-entry";
+    const codeLabel = document.createElement("label");
+    codeLabel.htmlFor = `existing-code-${release.id}`;
+    codeLabel.textContent = "Code";
+    const code = document.createElement("input");
+    code.type = "text";
+    code.id = codeLabel.htmlFor;
+    code.dataset.codeId = release.id;
+    code.placeholder = "xxxx-xxxx";
+    code.autocomplete = "off";
+    code.autocapitalize = "none";
+    code.spellcheck = false;
+    code.maxLength = 64;
+    code.value = suppliedCodes.get(release.id) || "";
+    code.setAttribute("aria-describedby", `code-state-${release.id}`);
+    const codeState = document.createElement("span");
+    codeState.id = `code-state-${release.id}`;
+    codeState.className = "muted";
+    codeState.textContent = "Code unverified";
+    code.addEventListener("input", () => {
+      const value = code.value.trim();
+      if (value) suppliedCodes.set(release.id, value);
+      else suppliedCodes.delete(release.id);
+      updateSelection();
+    });
+    entry.append(codeLabel, code, codeState);
+    existing.append(existingSummary, entry);
+    item.append(heading, details, existing);
     list?.append(item);
   }
   const unsupported = document.getElementById("unsupported-list");
@@ -97,6 +388,14 @@ function renderAccount(context) {
     }
   }
   account.hidden = false;
+  updateSelection();
+  if (focusId) {
+    const replacement = document.getElementById(`existing-code-${focusId}`);
+    if (replacement instanceof HTMLInputElement && !replacement.disabled) {
+      replacement.focus({ preventScroll: true });
+      if (cursor !== null) replacement.setSelectionRange(cursor, cursor);
+    }
+  }
   message("");
 }
 
@@ -110,6 +409,7 @@ async function scanCatalog() {
   try {
     const preferred = tabs.value || new URL(location.href).searchParams.get("tab");
     const found = await getToolsTabs();
+    logDebug(`Found ${found.length} Bandcamp Tools tabs.`);
     tabs.replaceChildren(new Option("Choose a Tools tab", ""));
     for (const tab of found) tabs.add(new Option(new URL(tab.url).hostname, String(tab.id)));
     picker.hidden = found.length < 2;
@@ -128,6 +428,7 @@ async function scanCatalog() {
 
 /** @param {CatalogRun} run */
 function renderProgress(run) {
+  currentRun = run;
   const completed = run.releases.filter((item) => item.status === "complete").length;
   progress.hidden = false;
   progress.max = run.releases.length;
@@ -136,27 +437,99 @@ function renderProgress(run) {
     pending: run.status === "failed" ? "Not processed" : "Queued",
     generating: "Generating…", reading: "Reading…", complete: "Done", error: "Failed",
   };
-  const items = document.querySelectorAll("#release-list li");
-  run.releases.forEach((item, index) => {
-    const state = items[index]?.querySelector(".release-state");
-    if (state) {
+  const items = new Map([...document.querySelectorAll("#release-list li")].map((item) => [item.getAttribute("data-release-id"), item]));
+  const sameAccount = current?.artist.id === run.artist.id;
+  run.releases.forEach((item) => {
+    const state = items.get(item.release.id)?.querySelector(".release-state");
+    if (state && sameAccount) {
       state.textContent = states[item.status];
       state.classList.toggle("error", item.status === "error");
     }
   });
   const balance = run.balance === null ? "Code allowance unavailable" : `${run.balance.toLocaleString()} codes remaining`;
-  setText("catalog-summary", `${balance} · ${run.releases.length} releases`);
+  if (current && sameAccount) {
+    current.snapshot.balance = run.balance;
+    setText("catalog-summary", `${completed} of ${run.releases.length} completed · ${balance}`);
+  }
+  showDownloadRecovery(run);
   if (run.status === "complete") {
     exportRows = run.releases.flatMap((item) => item.row ? [item.row] : []);
     setText("csv-ready", `${run.artist.name} · ${exportRows.length} codes ready to download.`);
     csvResult.hidden = false;
     exportMessage(`${completed} of ${run.releases.length} releases complete. CSV ready.`);
   } else if (run.status === "failed") {
-    exportMessage(`Stopped after ${completed} of ${run.releases.length} releases. ${run.error}`, true);
+    const reading = run.releases.find((item) => item.status === "reading");
+    if (busy && reading && !run.error) exportMessage(`Reading the existing batch for ${reading.release.title}… No codes generated.`);
+    else exportMessage(`Stopped after ${completed} of ${run.releases.length} releases. ${run.error || "The saved download is incomplete. Retry uses no codes."}`, true);
   } else {
     const active = run.releases.find((item) => item.status === "generating" || item.status === "reading");
     exportMessage(`${completed} of ${run.releases.length} releases complete.${active ? ` ${states[active.status]} ${active.release.title}` : ""}`);
   }
+}
+
+/** @param {CatalogRun} run */
+function showDownloadRecovery(run) {
+  recovery.hidden = true;
+  const item = retryableDownload(run);
+  if (!item?.batch) return;
+  try {
+    checkBatchOwner(item.batch, run.artist);
+  } catch {
+    return;
+  }
+  setText("recovery-summary", `${item.release.title} already has a batch. Retrying uses no codes.`);
+  originalBatch.href = item.batch.exportUrl;
+  recovery.hidden = false;
+}
+
+async function retrySavedDownload() {
+  const run = currentRun;
+  if (busy || loadingSavedRun || !run || !retryableDownload(run)) return;
+  busy = true;
+  updateControls();
+  try {
+    await retryBatchDownload(run, renderProgress);
+  } catch (error) {
+    renderProgress(run);
+    exportMessage(error instanceof Error ? error.message : "Could not read the saved batch.", true);
+  } finally {
+    busy = false;
+    updateControls();
+  }
+}
+
+async function initialize() {
+  updateControls();
+  try {
+    const saved = await loadExportRun();
+    logDebug(saved ? `Saved export found: ${saved.status}, ${saved.releases.length} releases.` : "No saved export found.");
+    await cacheRunMetadata(saved);
+    const item = saved ? retryableDownload(saved) : null;
+    if (saved && item?.batch) {
+      checkBatchOwner(item.batch, saved.artist);
+      generationAttempted = true;
+      currentRun = saved;
+      codesOrigin = saved.artist.origin;
+      suppliedCodes = new Map(saved.releases.filter((entry) => entry.suppliedCode)
+        .map((entry) => [entry.release.id, entry.suppliedCode || ""]));
+      current = { tabId: saved.tabId, artist: saved.artist, snapshot: {
+        origin: saved.artist.origin, balance: saved.balance,
+        releases: saved.releases.map((entry) => entry.release),
+        excludedTracks: 0, unsupported: [], batchCount: saved.releases.filter((entry) => entry.batch).length,
+      } };
+      renderAccount(current);
+      setText("artist-name", `Saved export: ${saved.artist.name}`);
+      renderProgress(saved);
+      return;
+    }
+  } catch (error) {
+    exportMessage(error instanceof Error ? error.message : "Could not load the saved export.", true);
+    return;
+  } finally {
+    loadingSavedRun = false;
+    updateControls();
+  }
+  await scanCatalog();
 }
 
 async function startCatalogExport() {
@@ -168,21 +541,40 @@ async function startCatalogExport() {
   try {
     const before = await readTools(context.tabId);
     if (before.origin !== context.artist.origin) throw new Error("The account changed. Scan the catalog again.");
+    const previous = new Map(context.snapshot.releases.map((release) => [release.id, release]));
+    before.releases = before.releases.map((release) => ({ ...release, ...previous.get(release.id) }));
+    if ([...selectedIds].some((id) => !before.releases.some((release) => release.id === id))) {
+      throw new Error("A selected release is no longer available. Scan again and review the selection.");
+    }
     context.snapshot = before;
-    renderAccount(context);
-    const count = before.releases.length;
-    if (!count) throw new Error("No releases are available to export.");
-    const required = count * 100;
-    if (before.balance === null) throw new Error("The code allowance could not be read. Scan the catalog again.");
-    if (before.balance < required) {
+    renderAccount(context, false);
+    const releases = before.releases.filter((release) => selectedIds.has(release.id));
+    const count = releases.length;
+    if (!count) throw new Error("Select at least one release.");
+    const values = suppliedRecord();
+    const summary = summarizeCodes(releases, values);
+    if (summary.error) throw new Error(summary.error);
+    const required = summary.required;
+    if (before.balance !== null && before.balance < required) {
       throw new Error(`This export requires ${required.toLocaleString()} codes; ${before.balance.toLocaleString()} are available.`);
     }
-    if (!window.confirm(`Generate 100 new codes for each of ${count} ${count === 1 ? "release" : "releases"}?\n\nThis uses ${required.toLocaleString()} Bandcamp codes. Continue?`)) {
+    const allowanceNote = required > 0 && before.balance === null
+      ? "\n\nThe allowance could not be read. Confirm that you checked Bandcamp and have enough codes before continuing." : "";
+    const suppliedNote = summary.supplied
+      ? `\n\nUse ${summary.supplied} supplied ${summary.supplied === 1 ? "code" : "codes"}. Confirm they are unused and belong to the selected releases. They have not been verified.` : "";
+    const action = required > 0
+      ? `Export ${count} selected ${count === 1 ? "release" : "releases"} using ${required.toLocaleString()} new Bandcamp codes?`
+      : `Export ${count} selected ${count === 1 ? "release" : "releases"} using supplied codes? No new codes will be generated.`;
+    if (!window.confirm(`${action}${suppliedNote}${allowanceNote}\n\nContinue?`)) {
       exportMessage("");
       return;
     }
     generationAttempted = true;
-    const run = await exportCatalog(context, renderProgress);
+    message("");
+    allowanceWarning.hidden = true;
+    codeWarning.hidden = true;
+    const run = await exportCatalog({ ...context, snapshot: { ...before, releases },
+      suppliedCodes: values, allowUnknownBalance: required > 0 && before.balance === null }, renderProgress);
     context.snapshot.balance = run.balance;
   } catch (error) {
     exportMessage(error instanceof Error ? error.message : "Could not export the catalog.", true);
@@ -194,8 +586,21 @@ async function startCatalogExport() {
 
 scan.addEventListener("click", scanCatalog);
 tabs.addEventListener("change", scanCatalog);
+selectAll.addEventListener("click", () => {
+  if (!current || busy || generationAttempted) return;
+  const releases = current.snapshot.releases;
+  for (const release of releases) reviewedIds.add(release.id);
+  const allSelected = releases.every((release) => selectedIds.has(release.id));
+  selectedIds = new Set(allSelected ? [] : releases.map((release) => release.id));
+  renderAccount(current, false);
+});
 generate.addEventListener("click", startCatalogExport);
+retryDownload.addEventListener("click", retrySavedDownload);
+retryDetails.addEventListener("click", () => {
+  if (current && !busy && !detailsLoading && !generationAttempted) loadAccountDetails(current, null, true);
+});
 download.addEventListener("click", () => {
   if (exportRows.length) downloadCatalogCsv(exportRows);
 });
-scanCatalog();
+initializeDebugPane();
+initialize();

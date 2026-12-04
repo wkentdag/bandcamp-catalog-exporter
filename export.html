@@ -10,7 +10,7 @@
   <body>
     <main>
       <header>
-        <h1>Bandcamp Catalog Exporter</h1>
+        <h1>Bandcamp Catalog Exporter <span id="extension-version" class="muted"></span></h1>
         <button id="scan" type="button">Scan catalog</button>
       </header>
       <div id="tab-picker" class="toolbar" hidden>
@@ -22,19 +22,45 @@
       <section id="account" hidden>
         <h2 id="artist-name"></h2>
         <p id="catalog-summary" class="muted"></p>
+        <div class="toolbar catalog-toolbar">
+          <button id="select-all" class="text-button" type="button">Select all</button>
+          <span id="details-status" class="muted" role="status" hidden></span>
+          <button id="retry-details" class="text-button" type="button" hidden>Retry details</button>
+        </div>
         <ul id="release-list" aria-label="Releases"></ul>
         <ul id="unsupported-list" hidden></ul>
+        <p id="allowance-warning" role="status" aria-live="polite" hidden></p>
+        <p id="code-warning" class="error" role="alert" hidden></p>
         <section class="export-controls" aria-label="Export catalog">
-          <button id="generate" type="button" disabled>Generate catalog codes</button>
-          <p class="muted">Uses 100 new codes per release. Keep this tab open until the CSV is ready.</p>
+          <button id="generate" type="button" disabled>Export selected</button>
+          <p class="muted">100 codes per release without an existing code.</p>
         </section>
       </section>
       <progress id="export-progress" value="0" max="1" aria-label="Completed releases" hidden></progress>
       <p id="export-status" role="status" aria-live="polite" hidden></p>
+      <div id="download-recovery" hidden>
+        <p id="recovery-summary"></p>
+        <div class="toolbar">
+          <button id="retry-download" type="button">Retry download</button>
+          <a id="original-batch" target="_blank" rel="noopener">Download original batch CSV</a>
+        </div>
+      </div>
       <div id="csv-result" hidden>
         <p id="csv-ready"></p>
         <button id="download" type="button">Download CSV</button>
       </div>
+      <label class="debug-toggle"><input id="debug-enabled" type="checkbox" aria-controls="debug-pane" /> Show debug logs</label>
     </main>
+    <section id="debug-pane" aria-labelledby="debug-title" hidden>
+      <header>
+        <h2 id="debug-title">Debug logs</h2>
+        <div class="debug-actions">
+          <button id="copy-debug" class="text-button" type="button">Copy logs</button>
+          <button id="clear-debug" class="text-button" type="button">Clear logs</button>
+        </div>
+      </header>
+      <p class="muted">Logs from this tab. Download codes and response contents are excluded.</p>
+      <pre id="debug-log" tabindex="0" aria-label="Debug logs"></pre>
+    </section>
   </body>
 </html>

@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "Bandcamp Catalog Exporter",
   "description": "Generate download codes for your Bandcamp artist catalog and export a CSV.",
-  "version": "0.0.4",
+  "version": "0.0.14",
   "action": {
     "default_title": "Open Bandcamp Catalog Exporter"
   },

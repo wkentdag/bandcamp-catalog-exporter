@@ -1,5 +1,21 @@
 // Keep Chrome API calls here; use JSDoc types from the data and catalog modules.
 
+import { logDebug, logDebugError } from "./debug.js";
+
+/** @returns {string} */
+export function getExtensionVersion() {
+  return chrome.runtime.getManifest().version;
+}
+
+/** @param {string} origin @returns {Promise<void>} */
+export async function requireHostAccess(origin) {
+  const allowed = await chrome.permissions.contains({ origins: [`${origin}/*`] });
+  logDebug(`Chrome site access for ${origin}: ${allowed ? "granted" : "not granted"}.`);
+  if (!allowed) {
+    throw new Error(`Chrome has not granted access to ${origin}. Open this extension's details in chrome://extensions and allow Bandcamp under Site access.`);
+  }
+}
+
 /** @returns {Promise<{ id: number, title: string, url: string }[]>} */
 export async function getToolsTabs() {
   const tabs = await chrome.tabs.query({ url: "https://*.bandcamp.com/tools*" });
@@ -34,25 +50,59 @@ export function generateBatch(tabId, request) {
 
 let storageConfigured = false;
 
+/** @returns {Promise<void>} */
+async function configureStorage() {
+  if (storageConfigured) return;
+  await chrome.storage.local.setAccessLevel({ accessLevel: "TRUSTED_CONTEXTS" });
+  storageConfigured = true;
+}
+
+/** @param {string} origin @param {string} [bandId] @returns {Promise<import('./bandcamp-data.js').MetadataCache | null>} */
+export async function loadMetadataCache(origin, bandId = "") {
+  const key = `metadata:${origin}`;
+  const result = await chrome.storage.local.get(key);
+  const cache = result[key];
+  if (!cache || cache.artist?.origin !== origin || !cache.artist.id ||
+      (bandId && cache.artist.id !== bandId) || !cache.releases || typeof cache.releases !== "object") return null;
+  return cache;
+}
+
+/** @param {import('./bandcamp-data.js').MetadataCache} cache @returns {Promise<void>} */
+export async function saveMetadataCache(cache) {
+  await configureStorage();
+  await chrome.storage.local.set({ [`metadata:${cache.artist.origin}`]: cache });
+}
+
+/** @returns {Promise<import('./catalog.js').CatalogRun | null>} */
+export async function loadExportRun() {
+  const { currentExport } = await chrome.storage.local.get("currentExport");
+  return currentExport || null;
+}
+
 /** @param {import('./catalog.js').CatalogRun} run @returns {Promise<void>} */
 export async function saveExportRun(run) {
-  if (!storageConfigured) {
-    await chrome.storage.local.setAccessLevel({ accessLevel: "TRUSTED_CONTEXTS" });
-    storageConfigured = true;
-  }
+  await configureStorage();
   await chrome.storage.local.set({ currentExport: run });
 }
 
 /** @param {number} tabId @param {string} command @param {object} [payload] */
 async function sendCommand(tabId, command, payload = {}) {
   let response;
+  const started = performance.now();
+  logDebug(`Tools command ${command} started (tab ${tabId}).`);
   try {
     response = await chrome.tabs.sendMessage(tabId, {
       source: "bandcamp-catalog-exporter", command, ...payload,
     });
-  } catch {
+  } catch (error) {
+    logDebugError(`Tools command ${command} could not reach tab ${tabId}.`, error);
     throw new Error("Reload your Bandcamp Tools tab, then click Scan catalog.");
   }
-  if (!response?.ok) throw new Error(response?.error || "Bandcamp page check failed.");
+  if (!response?.ok) {
+    const error = new Error(response?.error || "Bandcamp page check failed.");
+    logDebugError(`Tools command ${command} failed after ${Math.round(performance.now() - started)} ms.`, error);
+    throw error;
+  }
+  logDebug(`Tools command ${command} completed in ${Math.round(performance.now() - started)} ms.`);
   return response.data;
 }

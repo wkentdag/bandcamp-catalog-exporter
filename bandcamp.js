@@ -30,10 +30,20 @@
     return { form, select, name, quantity, submit };
   }
 
-  /** @returns {import('./bandcamp-data.js').ToolsSnapshot} */
-  function readTools() {
+  /** @returns {Promise<import('./bandcamp-data.js').ToolsSnapshot>} */
+  async function readTools() {
+    if (!/^\/tools\/?$/.test(location.pathname)) throw new Error("Open your Bandcamp Tools page.");
+    // Bandcamp mounts the code form after its account data has loaded.
+    await waitFor(() => {
+      const form = document.querySelector(FORM);
+      return form?.querySelector('[data-test="tralbum"]') &&
+        form.querySelector('[data-test="group-name"]') &&
+        form.querySelector('[data-test="quantity"]') &&
+        form.querySelector('button[type="submit"]') ? true : null;
+    }, "Bandcamp to finish loading the code form", 45000);
     const { select, quantity } = controls();
     const releases = [];
+    const seen = new Set();
     const unsupported = [];
     let excludedTracks = 0;
     for (const option of select.options) {
@@ -50,6 +60,8 @@
         unsupported.push(option.textContent.trim());
         continue;
       }
+      if (seen.has(option.value)) continue;
+      seen.add(option.value);
       const title = type === "album" && group instanceof HTMLOptGroupElement
         ? group.label : option.textContent.trim().replace(/ \(all tracks\)$/, "");
       releases.push({ id: option.value, title, type });
@@ -156,7 +168,8 @@
     if (document.querySelector(DIALOG)) throw new Error("Close the existing generation dialog first.");
     const option = [...select.options].find((item) => item.value === request.releaseId && !item.disabled);
     if (!option) throw new Error("The release is no longer available. Scan the catalog again.");
-    if (!/^\d+$/.test(quantity.max) || Number(quantity.max) < 100) {
+    const maximum = /^\d+$/.test(quantity.max) ? Number(quantity.max) : null;
+    if ((maximum === null && !request.allowUnknownBalance) || (maximum !== null && maximum < 100)) {
       throw new Error("At least 100 available codes are required.");
     }
     if (!request.groupName || request.groupName.length > 200 || findBatchRow(request.groupName)) {
