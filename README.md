@@ -2,7 +2,7 @@
 
 Quickly export your Bandcamp catalog by generating a spreadsheet with download codes for all our your artist or label page's releases.
 
-> [!NOTE]
+> [!WARNING]
 > This is a work-in-progress demo that hasn't been tested extensively.
 
 ## Install
