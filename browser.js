@@ -49,6 +49,23 @@ export function generateBatch(tabId, request) {
 }
 
 let storageConfigured = false;
+// Module state belongs to this exporter tab and resets when it closes.
+let metadataCacheEnabled = true;
+
+/** @param {boolean} enabled */
+export function setMetadataCacheEnabled(enabled) {
+  metadataCacheEnabled = enabled;
+  logDebug(`Metadata cache ${enabled ? "enabled" : "disabled"} for this tab.`);
+}
+
+/** @returns {Promise<number>} */
+export async function clearMetadataCache() {
+  const stored = await chrome.storage.local.get(null);
+  const keys = Object.keys(stored).filter((key) => key.startsWith("metadata:"));
+  if (keys.length) await chrome.storage.local.remove(keys);
+  logDebug(`Cleared metadata cache for ${keys.length} accounts. Saved exports were preserved.`);
+  return keys.length;
+}
 
 /** @returns {Promise<void>} */
 async function configureStorage() {
@@ -59,6 +76,10 @@ async function configureStorage() {
 
 /** @param {string} origin @param {string} [bandId] @returns {Promise<import('./bandcamp-data.js').MetadataCache | null>} */
 export async function loadMetadataCache(origin, bandId = "") {
+  if (!metadataCacheEnabled) {
+    logDebug(`Metadata cache read bypassed for ${origin}.`);
+    return null;
+  }
   const key = `metadata:${origin}`;
   const result = await chrome.storage.local.get(key);
   const cache = result[key];
@@ -69,6 +90,10 @@ export async function loadMetadataCache(origin, bandId = "") {
 
 /** @param {import('./bandcamp-data.js').MetadataCache} cache @returns {Promise<void>} */
 export async function saveMetadataCache(cache) {
+  if (!metadataCacheEnabled) {
+    logDebug(`Metadata cache write bypassed for ${cache.artist.origin}.`);
+    return;
+  }
   await configureStorage();
   await chrome.storage.local.set({ [`metadata:${cache.artist.origin}`]: cache });
 }

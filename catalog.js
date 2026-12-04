@@ -156,13 +156,10 @@ export async function exportCatalog(context, onProgress) {
       if (item.suppliedCode && !metadata) {
         // A supplied code must never cause generation merely to discover a URL.
         const [details] = await discoverReleases(owner, [item.release], () => {});
-        if (!details?.url) throw new Error("Release URL is unavailable. Scan again after its details load.");
-        metadata = (await loadMetadataCache(run.artist.origin, run.artist.id))?.releases[item.release.id] || null;
-        if (!metadata) {
-          const html = await fetchBandcampText(details.url);
-          if (parseArtist(html, run.artist.origin).id !== run.artist.id) throw new Error("Release belongs to another account.");
-          metadata = parseRelease(html, item.release.id, run.artist.origin);
-        }
+        if (!details?.url || !details.artistName) throw new Error("Release metadata is unavailable. Scan again after its details load.");
+        // Use the returned details directly when metadata storage is disabled.
+        metadata = { artistName: details.artistName, releaseName: details.title, releaseUrl: details.url,
+          releaseDate: details.releaseDate, tracklist: details.tracklist, visibility: details.visibility || "unknown" };
       }
       item.metadata = metadata;
       run.balance = before.balance;

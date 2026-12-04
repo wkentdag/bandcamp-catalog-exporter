@@ -33,7 +33,7 @@
         <p id="code-warning" class="error" role="alert" hidden></p>
         <section class="export-controls" aria-label="Export catalog">
           <button id="generate" type="button" disabled>Export selected</button>
-          <p class="muted">100 codes per release without an existing code.</p>
+          <p id="export-summary" class="muted"></p>
         </section>
       </section>
       <progress id="export-progress" value="0" max="1" aria-label="Completed releases" hidden></progress>
@@ -49,9 +49,12 @@
         <p id="csv-ready"></p>
         <button id="download" type="button">Download CSV</button>
       </div>
-      <label class="debug-toggle"><input id="debug-enabled" type="checkbox" aria-controls="debug-pane" /> Show debug logs</label>
+      <div class="panel-toggles">
+        <label class="panel-toggle"><input id="debug-enabled" type="checkbox" aria-controls="debug-pane" /> Show debug logs</label>
+        <label class="panel-toggle"><input id="developer-enabled" type="checkbox" aria-controls="developer-pane" /> Enable developer mode</label>
+      </div>
     </main>
-    <section id="debug-pane" aria-labelledby="debug-title" hidden>
+    <section id="debug-pane" class="auxiliary-pane" aria-labelledby="debug-title" hidden>
       <header>
         <h2 id="debug-title">Debug logs</h2>
         <div class="debug-actions">
@@ -61,6 +64,15 @@
       </header>
       <p class="muted">Logs from this tab. Download codes and response contents are excluded.</p>
       <pre id="debug-log" tabindex="0" aria-label="Debug logs"></pre>
+    </section>
+    <section id="developer-pane" class="auxiliary-pane" aria-labelledby="developer-title" hidden>
+      <h2 id="developer-title">Developer mode</h2>
+      <div class="toolbar">
+        <button id="clear-metadata" type="button">Clear metadata cache</button>
+        <label class="panel-toggle"><input id="disable-metadata" type="checkbox" aria-describedby="cache-help" /> Disable metadata cache</label>
+      </div>
+      <p id="cache-help" class="muted">Clear cached metadata for all accounts. Disabling the cache applies only to this tab.</p>
+      <p id="cache-status" role="status" hidden></p>
     </section>
   </body>
 </html>
