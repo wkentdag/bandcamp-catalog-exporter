@@ -176,7 +176,7 @@ progress {
 
 #release-list > li {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 180px;
+  grid-template-columns: minmax(0, 1fr) 240px;
   align-items: first baseline;
   gap: 16px 24px;
   padding: 16px 0;
@@ -222,6 +222,13 @@ progress {
   line-height: 1.5;
 }
 
+.release-codes {
+  display: grid;
+  align-content: start;
+  gap: 8px;
+  min-width: 0;
+}
+
 .code-form {
   display: grid;
   gap: 6px;
@@ -231,11 +238,11 @@ progress {
   margin: 0;
 }
 
-.code-actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px 12px;
-  margin: 4px 0;
+.text-button.inline-action {
+  display: inline;
+  padding: 0;
+  font: inherit;
+  vertical-align: baseline;
 }
 
 .code-entry label {
@@ -261,6 +268,7 @@ progress {
   padding-left: var(--release-indent);
   flex-basis: auto;
   font-weight: 600;
+  font-size: 18px;
   line-height: 1.5;
   cursor: pointer;
 }
@@ -277,7 +285,7 @@ progress {
 }
 
 .release-state {
-  text-align: right;
+  text-align: left;
   font-size: 13px;
   line-height: 1.5;
   flex: none;
@@ -375,9 +383,9 @@ progress {
     grid-template-columns: minmax(0, 1fr);
   }
 
-  .code-entry {
+  .release-codes {
     margin-left: var(--release-indent);
-    max-width: 180px;
+    max-width: 240px;
   }
 
   .release-heading {

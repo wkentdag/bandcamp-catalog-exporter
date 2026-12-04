@@ -241,8 +241,9 @@ function updateSelection() {
     input.setAttribute("aria-invalid", String(summary.invalidIds.includes(id) || summary.duplicateIds.includes(id) || invalidExistingCode(id)));
     const state = document.getElementById(`code-state-${id}`);
     if (state) {
-      state.hidden = !suppliedCodes.get(id);
-      state.textContent = currentCodeCheck(id)?.message || "Code unverified";
+      const check = currentCodeCheck(id);
+      state.hidden = !suppliedCodes.get(id) || check?.status === "unredeemed";
+      state.textContent = check?.status === "unredeemed" ? "" : check?.message || "Code unverified";
       state.classList.toggle("error", invalidExistingCode(id));
     }
   }
@@ -431,7 +432,7 @@ function renderAccount(context, resetSelection = true) {
     type.className = "muted release-state";
     const heading = document.createElement("div");
     heading.className = "release-heading";
-    heading.append(titleLine, type);
+    heading.append(titleLine);
     const details = document.createElement("div");
     details.className = "release-metadata muted";
     const description = [];
@@ -469,28 +470,30 @@ function renderAccount(context, resetSelection = true) {
     offer.hidden = showForm;
     const available = document.createElement("p");
     available.className = "muted";
-    available.textContent = `${remaining.toLocaleString()} unredeemed ${remaining === 1 ? "code" : "codes"} for this ${release.type === "album" ? "album" : "single"}. Use one?`;
-    const actions = document.createElement("div");
-    actions.className = "code-actions";
+    available.textContent = `${remaining.toLocaleString()} unredeemed ${remaining === 1 ? "code" : "codes"} for this ${release.type === "album" ? "album" : "single"}. `;
     const useCode = document.createElement("button");
     useCode.type = "button";
-    useCode.className = "text-button";
+    useCode.className = "text-button inline-action";
     useCode.dataset.codeAction = "fetch";
-    useCode.textContent = readingCodeId === release.id ? "Reading…" : readError ? "Retry" : "Use one";
+    useCode.textContent = readingCodeId === release.id ? "Reading…" : readError ? "Retry" : "Use one?";
     useCode.addEventListener("click", () => useExistingCode(release));
+    available.append(useCode);
     const manual = document.createElement("button");
     manual.type = "button";
-    manual.className = "text-button";
+    manual.className = "text-button inline-action";
     manual.dataset.codeAction = "manual";
-    manual.textContent = "Enter manually";
+    manual.textContent = "enter manually?";
     manual.addEventListener("click", () => {
       manualCodeIds.add(release.id);
       codeReadErrors.delete(release.id);
       renderAccount(context, false);
       document.getElementById(`existing-code-${release.id}`)?.focus();
     });
-    actions.append(useCode, manual);
-    offer.append(available, actions);
+    const or = document.createElement("span");
+    or.className = "muted";
+    or.textContent = "Or ";
+    available.append(" ", or, manual);
+    offer.append(available);
     if (readError) {
       const error = document.createElement("p");
       error.className = "error";
@@ -502,7 +505,7 @@ function renderAccount(context, resetSelection = true) {
     form.hidden = !showForm;
     const codeLabel = document.createElement("label");
     codeLabel.htmlFor = `existing-code-${release.id}`;
-    codeLabel.textContent = "Existing code (optional)";
+    codeLabel.textContent = "Existing code";
     const code = document.createElement("input");
     code.type = "text";
     code.id = codeLabel.htmlFor;
@@ -533,7 +536,10 @@ function renderAccount(context, resetSelection = true) {
     const info = document.createElement("div");
     info.className = "release-info";
     info.append(heading, details);
-    item.append(info, entry);
+    const codes = document.createElement("div");
+    codes.className = "release-codes";
+    codes.append(type, entry);
+    item.append(info, codes);
     list?.append(item);
   }
   const unsupported = document.getElementById("unsupported-list");
