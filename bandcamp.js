@@ -80,6 +80,19 @@
       balance: displayed ?? maximum,
       releases, excludedTracks, unsupported,
       batchCount: document.querySelectorAll('table[data-test="codes-table"] tbody tr').length,
+      batches: [...document.querySelectorAll('table[data-test="codes-table"] tbody tr')].flatMap((row, rowIndex) => {
+        const release = row.querySelector("td.release-title a");
+        if (!(row instanceof HTMLTableRowElement) || !(release instanceof HTMLAnchorElement)) return [];
+        const counts = row.cells[2]?.textContent.match(/([\d,]+)\s+of\s+([\d,]+)\s+codes redeemed/i);
+        if (!counts) return [];
+        const redeemed = Number(counts[1].replaceAll(",", ""));
+        const total = Number(counts[2].replaceAll(",", ""));
+        if (!Number.isSafeInteger(total) || !Number.isSafeInteger(redeemed) || redeemed > total) return [];
+        const redeemedLink = row.cells[2].querySelector('a[href*="/redeemed_codes.csv"]');
+        return [{ name: row.cells[1].textContent.trim(), releaseUrl: release.href,
+          rowIndex, redeemed, total, remaining: total - redeemed,
+          redeemedUrl: redeemedLink instanceof HTMLAnchorElement ? redeemedLink.href : null }];
+      }),
     };
   }
 
@@ -118,16 +131,20 @@
     return row instanceof HTMLTableRowElement ? row : null;
   }
 
-  /** @param {string} [groupName] @returns {Promise<import('./bandcamp-data.js').Batch>} */
-  async function readBatch(groupName) {
+  /** @param {string} [groupName] @param {string} [expectedReleaseUrl] @param {number} [rowIndex] @returns {Promise<import('./bandcamp-data.js').Batch>} */
+  async function readBatch(groupName, expectedReleaseUrl, rowIndex) {
     if (!/^\/tools\/?$/.test(location.pathname)) throw new Error("Open your Bandcamp Tools page.");
-    const row = findBatchRow(groupName);
-    if (!row) throw new Error("The expected code batch was not found.");
+    const row = rowIndex == null ? findBatchRow(groupName)
+      : document.querySelectorAll('table[data-test="codes-table"] tbody tr')[rowIndex];
+    if (!(row instanceof HTMLTableRowElement) || (groupName && row.cells[1]?.textContent.trim() !== groupName)) {
+      throw new Error("The code batch list changed. Scan the catalog again.");
+    }
     const release = row.querySelector("td.release-title a");
     const trigger = row.querySelector('button.context-menu-trigger[aria-haspopup="true"][aria-controls]');
     if (!(release instanceof HTMLAnchorElement) || !(trigger instanceof HTMLButtonElement)) {
       throw new Error("The batch row has an unexpected structure.");
     }
+    if (expectedReleaseUrl && release.href !== expectedReleaseUrl) throw new Error("The code batch belongs to another release. Scan again.");
     const wasOpen = trigger.getAttribute("aria-expanded") === "true";
     try {
       if (!wasOpen) trigger.click();
@@ -143,8 +160,10 @@
           !/^\d+$/.test(batchId) || !/^\d+$/.test(bandId)) {
         throw new Error("The batch Export link has an unexpected format.");
       }
+      const redeemedLink = row.cells[2].querySelector('a[href*="/redeemed_codes.csv"]');
       return { name: row.cells[1].textContent.trim(), releaseUrl: release.href,
-        exportUrl: url.href, batchId, bandId };
+        exportUrl: url.href, batchId, bandId,
+        redeemedUrl: redeemedLink instanceof HTMLAnchorElement ? redeemedLink.href : null };
     } finally {
       if (!wasOpen && trigger.getAttribute("aria-expanded") === "true") trigger.click();
     }
@@ -263,7 +282,7 @@
         message?.source !== "bandcamp-catalog-exporter") return;
     const actions = {
       "read-tools": () => readTools(),
-      "read-batch": () => readBatch(),
+      "read-batch": () => readBatch(message.groupName, message.releaseUrl, message.rowIndex),
       "check-form": () => checkForm(message.releaseId),
       "generate-batch": () => generateBatch(message.request),
     };

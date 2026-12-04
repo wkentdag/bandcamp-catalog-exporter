@@ -5,9 +5,10 @@ import { requireHostAccess } from "./browser.js";
 
 /** @typedef {"public" | "private" | "preorder" | "unknown"} Visibility */
 /** @typedef {{ id: string, title: string, type: "album" | "track", url?: string, artistName?: string, releaseDate?: string | null, tracklist?: string[], visibility?: Visibility, issue?: string }} Release */
-/** @typedef {{ origin: string, balance: number | null, releases: Release[], excludedTracks: number, unsupported: string[], batchCount: number }} ToolsSnapshot */
+/** @typedef {{ name: string, releaseUrl: string, rowIndex: number, total: number, redeemed: number, remaining: number, redeemedUrl?: string | null }} BatchSummary */
+/** @typedef {{ origin: string, balance: number | null, releases: Release[], excludedTracks: number, unsupported: string[], batchCount: number, batches?: BatchSummary[] }} ToolsSnapshot */
 /** @typedef {{ id: string, name: string, origin: string, profileUrl?: string }} Artist */
-/** @typedef {{ name: string, releaseUrl: string, exportUrl: string, bandId: string, batchId: string }} Batch */
+/** @typedef {{ name: string, releaseUrl: string, exportUrl: string, bandId: string, batchId: string, redeemedUrl?: string | null }} Batch */
 /** @typedef {{ origin: string, releaseId: string, groupName: string, allowUnknownBalance?: boolean }} GenerationRequest */
 /** @typedef {{ artistName: string, releaseName: string, releaseUrl: string, releaseDate?: string | null, tracklist?: string[], visibility: Visibility }} ReleaseMetadata */
 /** @typedef {{ artist: Artist, releases: Record<string, ReleaseMetadata> }} MetadataCache */
@@ -83,9 +84,10 @@ export function parseArtist(html, origin) {
  * Read the native single-column export after its metadata preamble.
  * Keep codes in memory for the user's CSV; do not redeem them.
  * @param {string} text
+ * @param {boolean} [allowEmpty]
  * @returns {{ codes: string[], redemptionUrl: string, batchName: string }}
  */
-export function parseCodeExport(text) {
+export function parseCodeExport(text, allowEmpty = false) {
   const lines = text.replace(/^\uFEFF/, "").split(/\r?\n/).map((line) => line.trim());
   const unquote = (/** @type {string} */ line) => line.replace(/^"(.*)"$/, "$1");
   const header = lines.findIndex((line) => unquote(line) === "code");
@@ -101,7 +103,7 @@ export function parseCodeExport(text) {
     }
     codes.push(unquote(line));
   }
-  if (!codes.length) throw new Error("The batch export contains no codes.");
+  if (!codes.length && !allowEmpty) throw new Error("The batch export contains no codes.");
 
   const redemptionUrl = lines.slice(0, header).find((line) => /^https:\/\//.test(line));
   if (!redemptionUrl) throw new Error("The batch export has no redemption URL.");
@@ -110,6 +112,22 @@ export function parseCodeExport(text) {
     throw new Error("The batch export has an unexpected redemption URL.");
   }
   return { codes, redemptionUrl: url.href, batchName };
+}
+
+/** @param {string} text @returns {Set<string>} */
+export function parseRedeemedCodes(text) {
+  const lines = text.replace(/^\uFEFF/, "").split(/\r?\n/).map((line) => line.trim());
+  const firstColumn = (/** @type {string} */ line) => line.split(",")[0].replace(/^"(.*)"$/, "$1").trim();
+  const header = lines.findIndex((line) => /^"?code"?,\s*"?redemption date"?$/i.test(line));
+  if (header < 0) throw new Error("The redeemed-code export has an unexpected header.");
+  const result = new Set();
+  for (const line of lines.slice(header + 1)) {
+    if (!line) continue;
+    const code = firstColumn(line);
+    if (!/^[a-z0-9]{4}-[a-z0-9]{4}$/i.test(code)) throw new Error("The redeemed-code export has an unexpected code format.");
+    result.add(code.toLowerCase());
+  }
+  return result;
 }
 
 /**

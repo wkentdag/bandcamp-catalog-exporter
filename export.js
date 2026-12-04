@@ -8,6 +8,7 @@ import { discoverReleases } from "./discovery.js";
 import { needsReleaseDetails, withMetadata } from "./metadata.js";
 import { logDebug, logDebugError, getDebugLog, subscribeDebugLog, clearDebugLog } from "./debug.js";
 import { readArtistJson } from "./metadata-api.js";
+import { releaseBatches, chooseExistingCode, checkExistingCode } from "./existing-codes.js";
 
 /** @typedef {import('./csv.js').ExportRow} ExportRow */
 /** @typedef {import('./catalog.js').ExportContext} ExportContext */
@@ -53,6 +54,56 @@ let codesOrigin = "";
 let detailsLoading = false;
 let detailsStartedAt = 0;
 let clearingMetadata = false;
+/** @type {string | null} */
+let readingCodeId = null;
+/** @type {Set<string>} */
+const manualCodeIds = new Set();
+/** @type {Map<string, string>} */
+const codeReadErrors = new Map();
+/** @type {Map<string, import('./existing-codes.js').CodeCheck & { code: string }>} */
+const codeChecks = new Map();
+
+/** @param {string} id */
+function currentCodeCheck(id) {
+  const check = codeChecks.get(id);
+  return check?.code.toLowerCase() === suppliedCodes.get(id)?.toLowerCase() ? check : undefined;
+}
+
+/** @param {string} id @returns {boolean} */
+function invalidExistingCode(id) {
+  const status = currentCodeCheck(id)?.status;
+  return status === "redeemed" || status === "not-found";
+}
+
+/** @param {import('./bandcamp-data.js').Release} release */
+async function useExistingCode(release) {
+  const context = current;
+  if (!context || busy || readingCodeId || generationAttempted || clearingMetadata) return;
+  readingCodeId = release.id;
+  codeReadErrors.delete(release.id);
+  renderAccount(context, false);
+  try {
+    const snapshot = await readTools(context.tabId);
+    if (snapshot.origin !== context.artist.origin || !snapshot.releases.some((item) => item.id === release.id)) {
+      throw new Error("The account or release changed. Scan the catalog again.");
+    }
+    context.snapshot.batches = snapshot.batches;
+    context.snapshot.balance = snapshot.balance;
+    const excluded = new Set([...suppliedCodes.values()].map((code) => code.toLowerCase()));
+    const code = await chooseExistingCode(context, release, snapshot, excluded);
+    if (current !== context) return;
+    suppliedCodes.set(release.id, code);
+    manualCodeIds.add(release.id);
+    codeChecks.set(release.id, { code, status: "unredeemed", message: "Not redeemed on Bandcamp" });
+    logDebug(`Selected an unredeemed code for ${release.id}. No codes generated.`);
+  } catch (error) {
+    logDebugError(`Could not read an existing code for ${release.id}.`, error);
+    codeReadErrors.set(release.id, "Could not read the code CSV. Retry or enter a code manually.");
+  } finally {
+    readingCodeId = null;
+    if (current === context) renderAccount(context, false);
+  }
+}
 
 function initializeDeveloperPane() {
   const enabled = /** @type {HTMLInputElement} */ (document.getElementById("developer-enabled"));
@@ -68,7 +119,7 @@ function initializeDeveloperPane() {
     cacheStatus.hidden = false;
   });
   clearMetadata.addEventListener("click", async () => {
-    if (busy || loadingSavedRun || detailsLoading || clearingMetadata) return;
+    if (busy || loadingSavedRun || detailsLoading || clearingMetadata || readingCodeId) return;
     clearingMetadata = true;
     updateControls();
     try {
@@ -129,11 +180,12 @@ function suppliedRecord() {
 }
 
 function updateControls() {
-  scan.disabled = busy || loadingSavedRun || clearingMetadata;
-  tabs.disabled = busy || loadingSavedRun || clearingMetadata;
-  retryDownload.disabled = busy || loadingSavedRun || clearingMetadata;
-  retryDetails.disabled = busy || loadingSavedRun || detailsLoading || clearingMetadata;
-  clearMetadata.disabled = busy || loadingSavedRun || detailsLoading || clearingMetadata;
+  const locked = busy || loadingSavedRun || clearingMetadata || !!readingCodeId;
+  scan.disabled = locked;
+  tabs.disabled = locked;
+  retryDownload.disabled = locked;
+  retryDetails.disabled = locked || detailsLoading;
+  clearMetadata.disabled = locked || detailsLoading;
   disableMetadata.disabled = clearMetadata.disabled;
   const missingDetails = current?.snapshot.releases.some((release) => release.issue || needsReleaseDetails(release));
   retryDetails.hidden = generationAttempted || detailsLoading || !missingDetails;
@@ -152,12 +204,16 @@ function updateControls() {
   const selected = current?.snapshot.releases.filter((release) => selectedIds.has(release.id)) || [];
   const summary = summarizeCodes(selected, suppliedRecord());
   const balance = current?.snapshot.balance;
-  generate.disabled = busy || loadingSavedRun || clearingMetadata || generationAttempted || !current?.artist.id || !selected.length || !!summary.error ||
+  generate.disabled = locked || generationAttempted || !current?.artist.id || !selected.length || !!summary.error || selected.some((release) => invalidExistingCode(release.id)) ||
     (balance != null && balance < summary.required);
   generate.textContent = summary.supplied > 0 && summary.required === 0 ? "Export CSV" : "Export selected";
-  selectAll.disabled = busy || loadingSavedRun || generationAttempted || !current?.snapshot.releases.length;
+  selectAll.disabled = locked || generationAttempted || !current?.snapshot.releases.length;
   for (const input of document.querySelectorAll('#release-list input')) {
-    if (input instanceof HTMLInputElement) input.disabled = busy || loadingSavedRun || generationAttempted;
+    if (input instanceof HTMLInputElement) input.disabled = locked || generationAttempted;
+  }
+  for (const button of document.querySelectorAll("button[data-code-action]")) {
+    if (button instanceof HTMLButtonElement) button.disabled = locked || generationAttempted ||
+      (button.dataset.codeAction === "fetch" && !current?.artist.id);
   }
 }
 
@@ -182,9 +238,13 @@ function updateSelection() {
   codeWarning.textContent = summary.error || "";
   for (const input of document.querySelectorAll("input[data-code-id]")) {
     const id = input.getAttribute("data-code-id") || "";
-    input.setAttribute("aria-invalid", String(summary.invalidIds.includes(id) || summary.duplicateIds.includes(id)));
+    input.setAttribute("aria-invalid", String(summary.invalidIds.includes(id) || summary.duplicateIds.includes(id) || invalidExistingCode(id)));
     const state = document.getElementById(`code-state-${id}`);
-    if (state) state.hidden = !suppliedCodes.get(id);
+    if (state) {
+      state.hidden = !suppliedCodes.get(id);
+      state.textContent = currentCodeCheck(id)?.message || "Code unverified";
+      state.classList.toggle("error", invalidExistingCode(id));
+    }
   }
   updateControls();
 }
@@ -221,6 +281,9 @@ async function readAccount(tabId) {
   }
   if (codesOrigin !== origin.origin) {
     suppliedCodes = new Map();
+    manualCodeIds.clear();
+    codeReadErrors.clear();
+    codeChecks.clear();
     codesOrigin = origin.origin;
   }
   const batch = result.batchCount ? await readExistingBatch(tabId) : null;
@@ -398,6 +461,45 @@ function renderAccount(context, resetSelection = true) {
     details.hidden = !details.childElementCount;
     const entry = document.createElement("div");
     entry.className = "code-entry";
+    const remaining = releaseBatches(result, release).reduce((sum, batch) => sum + batch.remaining, 0);
+    const readError = codeReadErrors.get(release.id);
+    const showForm = !!suppliedCodes.get(release.id) || manualCodeIds.has(release.id) || (!remaining && !readError) || generationAttempted;
+    const offer = document.createElement("div");
+    offer.className = "code-offer";
+    offer.hidden = showForm;
+    const available = document.createElement("p");
+    available.className = "muted";
+    available.textContent = `${remaining.toLocaleString()} unredeemed ${remaining === 1 ? "code" : "codes"} for this ${release.type === "album" ? "album" : "single"}. Use one?`;
+    const actions = document.createElement("div");
+    actions.className = "code-actions";
+    const useCode = document.createElement("button");
+    useCode.type = "button";
+    useCode.className = "text-button";
+    useCode.dataset.codeAction = "fetch";
+    useCode.textContent = readingCodeId === release.id ? "Reading…" : readError ? "Retry" : "Use one";
+    useCode.addEventListener("click", () => useExistingCode(release));
+    const manual = document.createElement("button");
+    manual.type = "button";
+    manual.className = "text-button";
+    manual.dataset.codeAction = "manual";
+    manual.textContent = "Enter manually";
+    manual.addEventListener("click", () => {
+      manualCodeIds.add(release.id);
+      codeReadErrors.delete(release.id);
+      renderAccount(context, false);
+      document.getElementById(`existing-code-${release.id}`)?.focus();
+    });
+    actions.append(useCode, manual);
+    offer.append(available, actions);
+    if (readError) {
+      const error = document.createElement("p");
+      error.className = "error";
+      error.textContent = readError;
+      offer.append(error);
+    }
+    const form = document.createElement("div");
+    form.className = "code-form";
+    form.hidden = !showForm;
     const codeLabel = document.createElement("label");
     codeLabel.htmlFor = `existing-code-${release.id}`;
     codeLabel.textContent = "Existing code (optional)";
@@ -417,13 +519,17 @@ function renderAccount(context, resetSelection = true) {
     codeState.id = `code-state-${release.id}`;
     codeState.className = "muted";
     codeState.textContent = "Code unverified";
+    code.addEventListener("focus", () => manualCodeIds.add(release.id));
     code.addEventListener("input", () => {
       const value = code.value.trim();
       if (value) suppliedCodes.set(release.id, value);
       else suppliedCodes.delete(release.id);
+      codeChecks.delete(release.id);
+      if (!generationAttempted) exportMessage("");
       updateSelection();
     });
-    entry.append(codeLabel, code, codeState);
+    form.append(codeLabel, code, codeState);
+    entry.append(offer, form);
     const info = document.createElement("div");
     info.className = "release-info";
     info.append(heading, details);
@@ -454,6 +560,7 @@ function renderAccount(context, resetSelection = true) {
 
 async function scanCatalog() {
   busy = true;
+  manualCodeIds.clear();
   current = null;
   updateControls();
   scan.textContent = "Scanning…";
@@ -587,7 +694,7 @@ async function initialize() {
 
 async function startCatalogExport() {
   const context = current;
-  if (busy || generationAttempted || !context) return;
+  if (busy || readingCodeId || generationAttempted || !context) return;
   busy = true;
   updateControls();
   exportMessage("Checking the catalog and allowance…");
@@ -611,10 +718,23 @@ async function startCatalogExport() {
     if (before.balance !== null && before.balance < required) {
       throw new Error(`This export requires ${required.toLocaleString()} codes; ${before.balance.toLocaleString()} are available.`);
     }
+    let unverified = 0;
+    for (const release of releases) {
+      const code = values[release.id];
+      if (!code) continue;
+      exportMessage(`Checking the existing code for ${release.title}…`);
+      const check = await checkExistingCode(context, release, before, code);
+      codeChecks.set(release.id, { ...check, code });
+      updateSelection();
+      if (check.status === "redeemed" || check.status === "not-found") {
+        throw new Error(`${release.title}: ${check.message}`);
+      }
+      if (check.status === "unverified") unverified++;
+    }
     const allowanceNote = required > 0 && before.balance === null
       ? "\n\nThe allowance could not be read. Confirm that you checked Bandcamp and have enough codes before continuing." : "";
     const suppliedNote = summary.supplied
-      ? `\n\nUse ${summary.supplied} supplied ${summary.supplied === 1 ? "code" : "codes"}. Confirm they are unused and belong to the selected releases. They have not been verified.` : "";
+      ? `\n\nUse ${summary.supplied} existing ${summary.supplied === 1 ? "code" : "codes"}. Confirm these codes have not already been assigned to another recipient.${unverified ? ` ${unverified} could not be verified against Bandcamp. Confirm they are unused and belong to the selected releases.` : " They were found in Bandcamp's unredeemed-code exports."}` : "";
     const action = required > 0
       ? `Export ${count} selected ${count === 1 ? "release" : "releases"} using ${required.toLocaleString()} new Bandcamp codes?`
       : `Export ${count} selected ${count === 1 ? "release" : "releases"} using supplied codes? No new codes will be generated.`;

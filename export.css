@@ -222,6 +222,22 @@ progress {
   line-height: 1.5;
 }
 
+.code-form {
+  display: grid;
+  gap: 6px;
+}
+
+.code-offer p {
+  margin: 0;
+}
+
+.code-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  margin: 4px 0;
+}
+
 .code-entry label {
   flex-basis: auto;
   font-weight: 400;
