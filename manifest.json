@@ -1,0 +1,12 @@
+{
+  "manifest_version": 3,
+  "name": "Bandcamp Catalog Exporter",
+  "description": "A local starting point for the Bandcamp Catalog Exporter.",
+  "version": "0.1.0",
+  "action": {
+    "default_title": "Open Bandcamp Catalog Exporter"
+  },
+  "background": {
+    "service_worker": "background.js"
+  }
+}
