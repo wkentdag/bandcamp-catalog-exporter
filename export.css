@@ -103,6 +103,20 @@ li {
   color: #526770;
 }
 
+.export-controls {
+  border-top: 1px solid #dce3e5;
+  margin-top: 24px;
+  padding-top: 24px;
+}
+
+.export-controls .toolbar {
+  margin-top: 12px;
+}
+
+#csv-result button {
+  margin-top: 12px;
+}
+
 #release-list {
   list-style: none;
   padding: 0;

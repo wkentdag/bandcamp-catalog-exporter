@@ -1,5 +1,5 @@
 // This content script operates only the observed artist Tools page.
-// It contains no action that confirms code generation.
+// Only the explicit generate-batch command confirms code generation.
 (() => {
   const FORM = 'form[data-test="codes-form"]';
   const DIALOG = '[data-test="generate-codes-dialog"]';
@@ -71,14 +71,14 @@
     };
   }
 
-  /** @template T @param {() => T | null} read @param {string} description @returns {Promise<T>} */
-  function waitFor(read, description) {
+  /** @template T @param {() => T | null} read @param {string} description @param {number} [timeoutMs] @returns {Promise<T>} */
+  function waitFor(read, description, timeoutMs = 8000) {
     return new Promise((resolve, reject) => {
       const observer = new MutationObserver(check);
       const timeout = setTimeout(() => {
         observer.disconnect();
         reject(new Error(`Timed out waiting for ${description}. Check the Tools page.`));
-      }, 8000);
+      }, timeoutMs);
       function check() {
         try {
           const result = read();
@@ -98,11 +98,19 @@
     });
   }
 
-  /** @returns {Promise<import('./bandcamp-data.js').Batch>} */
-  async function readBatch() {
-    controls();
-    const row = document.querySelector('table[data-test="codes-table"] tbody tr');
-    if (!(row instanceof HTMLTableRowElement)) throw new Error("No existing code batch was found.");
+  /** @param {string} [groupName] @returns {HTMLTableRowElement | null} */
+  function findBatchRow(groupName) {
+    const row = [...document.querySelectorAll('table[data-test="codes-table"] tbody tr')]
+      .find((row) => row instanceof HTMLTableRowElement &&
+        (!groupName || row.cells[1]?.textContent.trim() === groupName));
+    return row instanceof HTMLTableRowElement ? row : null;
+  }
+
+  /** @param {string} [groupName] @returns {Promise<import('./bandcamp-data.js').Batch>} */
+  async function readBatch(groupName) {
+    if (!/^\/tools\/?$/.test(location.pathname)) throw new Error("Open your Bandcamp Tools page.");
+    const row = findBatchRow(groupName);
+    if (!row) throw new Error("The expected code batch was not found.");
     const release = row.querySelector("td.release-title a");
     const trigger = row.querySelector('button.context-menu-trigger[aria-haspopup="true"][aria-controls]');
     if (!(release instanceof HTMLAnchorElement) || !(trigger instanceof HTMLButtonElement)) {
@@ -135,6 +143,63 @@
     element.value = value;
     element.dispatchEvent(new Event("input", { bubbles: true }));
     element.dispatchEvent(new Event("change", { bubbles: true }));
+  }
+
+  /**
+   * Confirm one new 100-code batch. Never retry this operation automatically.
+   * @param {import('./bandcamp-data.js').GenerationRequest} request
+   * @returns {Promise<{ batch: import('./bandcamp-data.js').Batch, balance: number | null }>}
+   */
+  async function generateBatch(request) {
+    if (location.origin !== request.origin) throw new Error("The account changed. Scan the catalog again.");
+    const { form, select, name, quantity, submit } = controls();
+    if (document.querySelector(DIALOG)) throw new Error("Close the existing generation dialog first.");
+    const option = [...select.options].find((item) => item.value === request.releaseId && !item.disabled);
+    if (!option) throw new Error("The release is no longer available. Scan the catalog again.");
+    if (!/^\d+$/.test(quantity.max) || Number(quantity.max) < 100) {
+      throw new Error("At least 100 available codes are required.");
+    }
+    if (!request.groupName || request.groupName.length > 200 || findBatchRow(request.groupName)) {
+      throw new Error("The new batch needs a unique name of at most 200 characters.");
+    }
+    const previous = { release: select.value, name: name.value, quantity: quantity.value };
+    let confirmed = false;
+    try {
+      setValue(select, request.releaseId);
+      setValue(name, request.groupName);
+      setValue(quantity, "100");
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      if (select.value !== request.releaseId || name.value !== request.groupName ||
+          quantity.value !== "100" || !form.checkValidity() || submit.disabled) {
+        throw new Error("Bandcamp did not accept the form values.");
+      }
+      submit.click();
+      const dialog = await waitFor(() => document.querySelector(DIALOG), "the generation confirmation");
+      const title = option.parentElement instanceof HTMLOptGroupElement && /^a/.test(request.releaseId)
+        ? option.parentElement.label : option.textContent.trim();
+      const confirm = dialog.querySelector("button.confirm");
+      if (!dialog.textContent.includes("100 codes") || !dialog.textContent.includes(`"${title}"`) ||
+          !(confirm instanceof HTMLButtonElement) || confirm.textContent.trim() !== "OK" || confirm.disabled) {
+        throw new Error("The confirmation does not match the selected release and quantity.");
+      }
+      confirmed = true;
+      confirm.click();
+      await waitFor(() => findBatchRow(request.groupName), "the new code batch", 30000);
+      const batch = await readBatch(request.groupName);
+      // The form may disappear at zero balance; batch reading does not depend on it.
+      const currentQuantity = document.querySelector(`${FORM} input[data-test="quantity"]`);
+      const balance = currentQuantity instanceof HTMLInputElement && /^\d+$/.test(currentQuantity.max)
+        ? Number(currentQuantity.max) : null;
+      return { batch, balance };
+    } finally {
+      if (!confirmed) {
+        const cancel = document.querySelector(`${DIALOG} .cancel button`);
+        if (cancel instanceof HTMLButtonElement) cancel.click();
+        setValue(select, previous.release);
+        setValue(name, previous.name);
+        setValue(quantity, previous.quantity);
+      }
+    }
   }
 
   /** @param {string} releaseId @returns {Promise<string>} */
@@ -187,6 +252,7 @@
       "read-tools": () => readTools(),
       "read-batch": () => readBatch(),
       "check-form": () => checkForm(message.releaseId),
+      "generate-batch": () => generateBatch(message.request),
     };
     const action = actions[message.command];
     if (!action) return;

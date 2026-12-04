@@ -23,6 +23,15 @@ export function checkForm(tabId, releaseId) {
   return sendCommand(tabId, "check-form", { releaseId });
 }
 
+/**
+ * @param {number} tabId
+ * @param {import('./bandcamp-data.js').GenerationRequest} request
+ * @returns {Promise<{ batch: import('./bandcamp-data.js').Batch, balance: number | null }>}
+ */
+export function generateBatch(tabId, request) {
+  return sendCommand(tabId, "generate-batch", { request });
+}
+
 /** @param {number} tabId @param {string} command @param {object} [payload] */
 async function sendCommand(tabId, command, payload = {}) {
   let response;

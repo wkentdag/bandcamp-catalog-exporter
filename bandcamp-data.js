@@ -4,6 +4,7 @@
 /** @typedef {{ origin: string, balance: number | null, releases: Release[], excludedTracks: number, unsupported: string[], batchCount: number }} ToolsSnapshot */
 /** @typedef {{ id: string, name: string, origin: string }} Artist */
 /** @typedef {{ name: string, releaseUrl: string, exportUrl: string, bandId: string, batchId: string }} Batch */
+/** @typedef {{ origin: string, releaseId: string, groupName: string }} GenerationRequest */
 
 /**
  * Read the artist identity from a public page, not the Tools page.
@@ -25,26 +26,26 @@ export function parseArtist(html, origin) {
 }
 
 /**
- * Inspect the native single-column export after its metadata preamble.
- * Return counts and metadata; do not retain or display actual codes.
+ * Read the native single-column export after its metadata preamble.
+ * Keep codes in memory for the user's CSV; do not redeem them.
  * @param {string} text
- * @returns {{ count: number, redemptionUrl: string }}
+ * @returns {{ codes: string[], redemptionUrl: string }}
  */
-export function inspectCodeExport(text) {
+export function parseCodeExport(text) {
   const lines = text.replace(/^\uFEFF/, "").split(/\r?\n/).map((line) => line.trim());
   const unquote = (/** @type {string} */ line) => line.replace(/^"(.*)"$/, "$1");
   const header = lines.findIndex((line) => unquote(line) === "code");
   if (header < 0) throw new Error("The download did not contain the expected code column. Check your Bandcamp login.");
 
-  let count = 0;
+  const codes = [];
   for (const line of lines.slice(header + 1)) {
     if (!line) continue;
     if (!/^[a-z0-9]{4}-[a-z0-9]{4}$/i.test(unquote(line))) {
       throw new Error("The code export has an unexpected format.");
     }
-    count++;
+    codes.push(unquote(line));
   }
-  if (!count) throw new Error("The batch export contains no codes.");
+  if (!codes.length) throw new Error("The batch export contains no codes.");
 
   const redemptionUrl = lines.slice(0, header).find((line) => /^https:\/\//.test(line));
   if (!redemptionUrl) throw new Error("The batch export has no redemption URL.");
@@ -52,7 +53,34 @@ export function inspectCodeExport(text) {
   if (!isBandcampUrl(url) || url.pathname !== "/yum" || url.search || url.hash) {
     throw new Error("The batch export has an unexpected redemption URL.");
   }
-  return { count, redemptionUrl: url.href };
+  return { codes, redemptionUrl: url.href };
+}
+
+/**
+ * Match public release metadata to the selected Tools option.
+ * @param {string} html
+ * @param {string} releaseId
+ * @param {string} origin
+ * @returns {{ artistName: string, releaseName: string, releaseUrl: string }}
+ */
+export function parseRelease(html, releaseId, origin) {
+  const page = new DOMParser().parseFromString(html, "text/html");
+  const raw = page.querySelector("[data-tralbum]")?.getAttribute("data-tralbum");
+  if (!raw) throw new Error("Release metadata was not found.");
+  const release = JSON.parse(raw);
+  const type = release.current?.type;
+  const id = type === "album" ? `a${release.id}` : type === "track" ? `t${release.id}` : "";
+  if (id !== releaseId) throw new Error("The generated batch does not match the selected release.");
+  if (typeof release.artist !== "string" || !release.artist.trim() ||
+      typeof release.current.title !== "string" || !release.current.title.trim() ||
+      typeof release.url !== "string") {
+    throw new Error("The release metadata is incomplete.");
+  }
+  const url = new URL(release.url, origin);
+  if (!isBandcampUrl(url) || url.origin !== origin || !/^\/(album|track)\//.test(url.pathname)) {
+    throw new Error("The release URL does not match the artist account.");
+  }
+  return { artistName: release.artist, releaseName: release.current.title, releaseUrl: url.href };
 }
 
 /** @param {URL} url @returns {boolean} */
@@ -76,7 +104,7 @@ export async function fetchBandcampText(address) {
   });
   const finalUrl = new URL(response.url);
   if (!isBandcampUrl(finalUrl) || finalUrl.pathname.startsWith("/login")) {
-    throw new Error("Sign in to Bandcamp, reload the Tools page, and read the account again.");
+    throw new Error("Sign in to Bandcamp, reload Tools, then click Scan catalog.");
   }
   if (!response.ok) throw new Error(`Bandcamp returned HTTP ${response.status}.`);
   // An artist homepage can redirect to its featured release.
