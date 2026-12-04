@@ -1,10 +1,13 @@
 /**
  * Open the exporter page in a new tab.
+ * @param {{ id?: number }} tab
  * @returns {Promise<void>}
  */
-async function openExporter() {
+async function openExporter(tab) {
+  const url = new URL(chrome.runtime.getURL("export.html"));
+  if (typeof tab.id === "number") url.searchParams.set("tab", String(tab.id));
   await chrome.tabs.create({
-    url: chrome.runtime.getURL("export.html"),
+    url: url.href,
   });
 }
 

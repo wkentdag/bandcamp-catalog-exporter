@@ -5,12 +5,39 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Bandcamp Catalog Exporter</title>
     <link rel="stylesheet" href="export.css" />
+    <script type="module" src="export.js"></script>
   </head>
   <body>
     <main>
       <h1>Bandcamp Catalog Exporter</h1>
-      <p class="greeting">Hello World.</p>
-      <p>The extension is running locally.</p>
+      <p>Open your artist's Bandcamp Tools page and sign in. Then read your account below.</p>
+      <div class="toolbar">
+        <label for="tools-tab">Bandcamp Tools tab</label>
+        <select id="tools-tab"><option value="">No Tools tab selected</option></select>
+        <button id="refresh-tabs" type="button">Refresh tabs</button>
+        <button id="scan" type="button" disabled>Read account</button>
+      </div>
+      <p id="status" role="status" aria-live="polite">Looking for a Bandcamp Tools tab…</p>
+
+      <section id="account" hidden>
+        <h2 id="artist-name"></h2>
+        <p id="artist-details"></p>
+        <p id="allowance"></p>
+        <h3>Releases</h3>
+        <ul id="release-list"></ul>
+        <p id="release-summary"></p>
+        <ul id="unsupported-list"></ul>
+
+        <section class="checks" aria-labelledby="checks-title">
+          <h3 id="checks-title">Check Bandcamp access</h3>
+          <p>Check that an existing batch can be read. Codes will not be displayed or redeemed.</p>
+          <button id="batch-check" type="button" disabled>Read existing batch</button>
+          <p id="batch-status" role="status" aria-live="polite"></p>
+          <p id="form-description">The form check opens and cancels Bandcamp's generation confirmation, then restores your form values.</p>
+          <button id="form-check" type="button" aria-describedby="form-description" disabled>Check form without generating</button>
+          <p id="form-status" role="status" aria-live="polite"></p>
+        </section>
+      </section>
     </main>
   </body>
 </html>

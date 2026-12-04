@@ -1,0 +1,199 @@
+// This content script operates only the observed artist Tools page.
+// It contains no action that confirms code generation.
+(() => {
+  const FORM = 'form[data-test="codes-form"]';
+  const DIALOG = '[data-test="generate-codes-dialog"]';
+
+  /** @param {string} selector @returns {HTMLElement} */
+  function required(selector) {
+    const element = document.querySelector(selector);
+    if (!(element instanceof HTMLElement)) {
+      throw new Error("The expected Bandcamp controls were not found. Sign in and open Track/album codes.");
+    }
+    return element;
+  }
+
+  /** @returns {{ form: HTMLFormElement, select: HTMLSelectElement, name: HTMLInputElement, quantity: HTMLInputElement, submit: HTMLButtonElement }} */
+  function controls() {
+    if (!/^\/tools\/?$/.test(location.pathname)) throw new Error("Open the Bandcamp Tools page.");
+    const form = required(FORM);
+    const select = required(`${FORM} select[data-test="tralbum"]`);
+    const name = required(`${FORM} input[data-test="group-name"]`);
+    const quantity = required(`${FORM} input[data-test="quantity"]`);
+    const submit = required(`${FORM} button[type="submit"]`);
+    if (!(form instanceof HTMLFormElement) || !(select instanceof HTMLSelectElement) ||
+        !(name instanceof HTMLInputElement) || !(quantity instanceof HTMLInputElement) ||
+        !(submit instanceof HTMLButtonElement) || submit.textContent.trim() !== "Generate codes" ||
+        quantity.min !== "100" || quantity.step !== "100") {
+      throw new Error("The Bandcamp generation form has changed. Check its controls before continuing.");
+    }
+    return { form, select, name, quantity, submit };
+  }
+
+  /** @returns {import('./bandcamp-data.js').ToolsSnapshot} */
+  function readTools() {
+    const { select, quantity } = controls();
+    const releases = [];
+    const unsupported = [];
+    let excludedTracks = 0;
+    for (const option of select.options) {
+      if (option.disabled || !option.value) continue;
+      const group = option.parentElement;
+      const hasAlbum = group instanceof HTMLOptGroupElement &&
+        [...group.querySelectorAll("option")].some((item) => /^a\d+$/.test(item.value));
+      if (/^t\d+$/.test(option.value) && hasAlbum) {
+        excludedTracks++;
+        continue;
+      }
+      const type = /^a\d+$/.test(option.value) ? "album" : /^t\d+$/.test(option.value) ? "track" : null;
+      if (!type) {
+        unsupported.push(option.textContent.trim());
+        continue;
+      }
+      const title = type === "album" && group instanceof HTMLOptGroupElement
+        ? group.label : option.textContent.trim().replace(/ \(all tracks\)$/, "");
+      releases.push({ id: option.value, title, type });
+    }
+
+    const descriptions = (quantity.getAttribute("aria-describedby") || "").split(/\s+/);
+    const balanceText = descriptions.map((id) => document.getElementById(id)?.textContent || "").join(" ");
+    const match = balanceText.match(/([\d,]+)\s+remaining/i);
+    const displayed = match ? Number(match[1].replaceAll(",", "")) : null;
+    const maximum = /^\d+$/.test(quantity.max) ? Number(quantity.max) : null;
+    if (displayed !== null && maximum !== null && displayed !== maximum) {
+      throw new Error("The displayed allowance and quantity limit differ. Check the Tools page.");
+    }
+    return {
+      origin: location.origin,
+      balance: displayed ?? maximum,
+      releases, excludedTracks, unsupported,
+      batchCount: document.querySelectorAll('table[data-test="codes-table"] tbody tr').length,
+    };
+  }
+
+  /** @template T @param {() => T | null} read @param {string} description @returns {Promise<T>} */
+  function waitFor(read, description) {
+    return new Promise((resolve, reject) => {
+      const observer = new MutationObserver(check);
+      const timeout = setTimeout(() => {
+        observer.disconnect();
+        reject(new Error(`Timed out waiting for ${description}. Check the Tools page.`));
+      }, 8000);
+      function check() {
+        try {
+          const result = read();
+          if (result) {
+            observer.disconnect();
+            clearTimeout(timeout);
+            resolve(result);
+          }
+        } catch (error) {
+          observer.disconnect();
+          clearTimeout(timeout);
+          reject(error);
+        }
+      }
+      observer.observe(document.documentElement, { childList: true, subtree: true, attributes: true });
+      check();
+    });
+  }
+
+  /** @returns {Promise<import('./bandcamp-data.js').Batch>} */
+  async function readBatch() {
+    controls();
+    const row = document.querySelector('table[data-test="codes-table"] tbody tr');
+    if (!(row instanceof HTMLTableRowElement)) throw new Error("No existing code batch was found.");
+    const release = row.querySelector("td.release-title a");
+    const trigger = row.querySelector('button.context-menu-trigger[aria-haspopup="true"][aria-controls]');
+    if (!(release instanceof HTMLAnchorElement) || !(trigger instanceof HTMLButtonElement)) {
+      throw new Error("The batch row has an unexpected structure.");
+    }
+    const wasOpen = trigger.getAttribute("aria-expanded") === "true";
+    try {
+      if (!wasOpen) trigger.click();
+      const anchor = await waitFor(() => {
+        const menu = document.getElementById(trigger.getAttribute("aria-controls"));
+        return [...(menu?.querySelectorAll("a") || [])].find((item) =>
+          item.textContent.trim() === "Export") || null;
+      }, "the batch Export link");
+      const url = new URL(anchor.href);
+      const batchId = url.searchParams.get("id") || "";
+      const bandId = url.searchParams.get("band_id") || "";
+      if (url.origin !== "https://bandcamp.com" || url.pathname !== "/download_codes.csv" ||
+          !/^\d+$/.test(batchId) || !/^\d+$/.test(bandId)) {
+        throw new Error("The batch Export link has an unexpected format.");
+      }
+      return { name: row.cells[1].textContent.trim(), releaseUrl: release.href,
+        exportUrl: url.href, batchId, bandId };
+    } finally {
+      if (!wasOpen && trigger.getAttribute("aria-expanded") === "true") trigger.click();
+    }
+  }
+
+  /** @param {HTMLInputElement | HTMLSelectElement} element @param {string} value */
+  function setValue(element, value) {
+    element.value = value;
+    element.dispatchEvent(new Event("input", { bubbles: true }));
+    element.dispatchEvent(new Event("change", { bubbles: true }));
+  }
+
+  /** @param {string} releaseId @returns {Promise<string>} */
+  async function checkForm(releaseId) {
+    const { form, select, name, quantity, submit } = controls();
+    if (document.querySelector(DIALOG)) throw new Error("Close the existing generation dialog first.");
+    const option = [...select.options].find((item) => item.value === releaseId && !item.disabled);
+    if (!option) throw new Error("The release is no longer available. Read the account again.");
+    if (Number(quantity.max) < 100) throw new Error("The form check needs an allowance of at least 100. It will not generate codes.");
+    const previous = { release: select.value, name: name.value, quantity: quantity.value };
+    let dialog = null;
+    try {
+      setValue(select, releaseId);
+      setValue(name, "catalog-exporter-form-check");
+      setValue(quantity, "100");
+      // Let the page apply its input/change handlers before submitting.
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      if (select.value !== releaseId || name.value !== "catalog-exporter-form-check" ||
+          quantity.value !== "100" || !form.checkValidity() || submit.disabled) {
+        throw new Error("Bandcamp did not accept the form values.");
+      }
+      submit.click();
+      dialog = await waitFor(() => document.querySelector(DIALOG), "the generation confirmation");
+      const title = option.parentElement instanceof HTMLOptGroupElement && /^a/.test(releaseId)
+        ? option.parentElement.label : option.textContent.trim();
+      if (!dialog.textContent.includes("100 codes") || !dialog.textContent.includes(title)) {
+        throw new Error("The confirmation does not match the expected release and quantity.");
+      }
+      return `Bandcamp accepted 100 codes for ${title}. The confirmation was cancelled.`;
+    } finally {
+      const current = dialog || document.querySelector(DIALOG);
+      if (current) {
+        const cancel = current.querySelector(".cancel button");
+        if (!(cancel instanceof HTMLButtonElement)) {
+          throw new Error("The Cancel button was not found. Close the dialog on the Tools page.");
+        }
+        cancel.click();
+        await waitFor(() => !document.querySelector(DIALOG) || null, "the confirmation to close");
+      }
+      setValue(select, previous.release);
+      setValue(name, previous.name);
+      setValue(quantity, previous.quantity);
+    }
+  }
+
+  chrome.runtime.onMessage.addListener((message, sender, respond) => {
+    if (sender.id !== chrome.runtime.id || !sender.url?.startsWith(chrome.runtime.getURL("export.html")) ||
+        message?.source !== "bandcamp-catalog-exporter") return;
+    const actions = {
+      "read-tools": () => readTools(),
+      "read-batch": () => readBatch(),
+      "check-form": () => checkForm(message.releaseId),
+    };
+    const action = actions[message.command];
+    if (!action) return;
+    Promise.resolve().then(action).then(
+      (data) => respond({ ok: true, data }),
+      (error) => respond({ ok: false, error: error instanceof Error ? error.message : "Bandcamp page check failed." }),
+    );
+    return true;
+  });
+})();

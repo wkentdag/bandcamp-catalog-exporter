@@ -18,7 +18,7 @@ body {
 
 main {
   width: 100%;
-  max-width: 560px;
+  max-width: 800px;
   padding: 32px;
   background: #fff;
   border: 1px solid #dce3e5;
@@ -36,7 +36,78 @@ p {
   line-height: 1.5;
 }
 
-.greeting {
-  font-size: 20px;
+h2 {
+  margin: 32px 0 8px;
+}
+
+h3 {
+  margin: 24px 0 12px;
+}
+
+.toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin-top: 24px;
+  align-items: center;
+}
+
+label {
+  flex-basis: 100%;
   font-weight: 600;
+}
+
+button,
+select {
+  padding: 10px 12px;
+  font: inherit;
+  color: inherit;
+  background: #fff;
+  border: 1px solid #aebec4;
+  border-radius: 6px;
+}
+
+select {
+  flex: 1;
+  min-width: 0;
+}
+
+button {
+  cursor: pointer;
+}
+
+button:hover:enabled {
+  background: #edf4f5;
+}
+
+button:disabled {
+  cursor: default;
+  opacity: 0.5;
+}
+
+:focus-visible {
+  outline: 3px solid #00677a;
+  outline-offset: 3px;
+}
+
+li {
+  margin: 8px 0;
+  overflow-wrap: anywhere;
+}
+
+.checks {
+  border-top: 1px solid #dce3e5;
+  margin-top: 24px;
+}
+
+.checks button {
+  margin-top: 12px;
+}
+
+.error {
+  color: #a51d27;
+}
+
+[hidden] {
+  display: none;
 }
