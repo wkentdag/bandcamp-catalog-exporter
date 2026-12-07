@@ -51,8 +51,9 @@ export function decodeText(value) {
 
 /** @param {Batch} batch @param {Artist} owner @returns {void} */
 export function checkBatchOwner(batch, owner) {
-  if (batch.bandId !== owner.id || new URL(batch.releaseUrl).origin !== owner.origin) {
-    throw new Error("This batch does not match the artist account. Label accounts are not verified yet.");
+  if (batch.bandId !== owner.id) throw new Error("This code group belongs to a different Bandcamp account.");
+  if (new URL(batch.releaseUrl).origin !== owner.origin) {
+    throw new Error("This code group's release link uses a different domain from the Tools page.");
   }
   const url = new URL(batch.exportUrl);
   if (url.origin !== "https://bandcamp.com" || url.pathname !== "/download_codes.csv" ||

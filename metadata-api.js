@@ -6,19 +6,6 @@ import { logDebug } from "./debug.js";
 /** @typedef {import('./bandcamp-data.js').Artist} Artist */
 /** @typedef {import('./bandcamp-data.js').ReleaseMetadata} ReleaseMetadata */
 
-/** @param {string} bandId @param {string} origin @returns {Promise<Artist>} */
-export async function readArtistJson(bandId, origin) {
-  if (!/^\d+$/.test(bandId)) throw new Error("A Bandcamp account ID is required for JSON metadata.");
-  const url = new URL("https://bandcamp.com/api/mobile/25/band_details");
-  url.searchParams.set("band_id", bandId);
-  const band = JSON.parse(await fetchBandcampText(url.href, { anonymous: true, timeoutMs: 60000 }));
-  if (String(band?.id) !== bandId || typeof band.name !== "string" || !band.name.trim() ||
-      typeof band.bandcamp_url !== "string" || new URL(band.bandcamp_url).origin !== origin) {
-    throw new Error("JSON account metadata does not match the Tools account.");
-  }
-  return { id: bandId, name: decodeText(band.name), origin };
-}
-
 /**
  * Read by the account and release IDs from Tools. No release URL is needed.
  * Keep the public request anonymous so private status is not inferred from owner access.

@@ -1,13 +1,12 @@
 // @ts-check
 
-import { getExtensionVersion, getToolsTabs, readTools, readExistingBatch, loadExportRun, clearExportRun, watchExportRun, loadMetadataCache, saveMetadataCache, clearMetadataCache, setMetadataCacheEnabled } from "./browser.js";
+import { getExtensionVersion, getToolsTabs, readTools, loadExportRun, clearExportRun, watchExportRun, loadMetadataCache, saveMetadataCache, clearMetadataCache, setMetadataCacheEnabled } from "./browser.js";
 import { parseArtist, checkBatchOwner, fetchBandcampText, isBandcampUrl, summarizeCodes } from "./bandcamp-data.js";
 import { downloadCatalogCsv } from "./csv.js";
 import { exportCatalog, resumeCatalog, retryableDownload, retryBatchDownload } from "./catalog.js";
 import { discoverReleases } from "./discovery.js";
 import { needsReleaseDetails, withMetadata } from "./metadata.js";
 import { logDebug, logDebugError, getDebugLog, subscribeDebugLog, clearDebugLog } from "./debug.js";
-import { readArtistJson } from "./metadata-api.js";
 import { releaseBatches, chooseExistingCode, checkExistingCode } from "./existing-codes.js";
 import { withRunLock, exportIsActive } from "./run-lock.js";
 
@@ -373,23 +372,21 @@ async function readAccount(tabId) {
     codeChecks.clear();
     codesOrigin = origin.origin;
   }
-  const batch = result.batchCount ? await readExistingBatch(tabId) : null;
-  const cached = await loadMetadataCache(origin.origin, batch?.bandId || "");
+  const cached = await loadMetadataCache(origin.origin);
   logDebug(`Tools scan: ${result.releases.length} releases on ${origin.origin}, ${result.balance ?? "unknown"} codes remaining. Metadata cache ${cached ? "found" : "not found"}.`);
-  const owner = cached?.artist || { id: batch?.bandId || "", name: origin.hostname, origin: origin.origin,
-    profileUrl: batch?.releaseUrl || `${origin.origin}/` };
-  if (batch) checkBatchOwner(batch, owner);
+  const owner = cached?.artist || { id: "", name: origin.hostname, origin: origin.origin,
+    profileUrl: `${origin.origin}/` };
   result.releases = result.releases.map((release) => withMetadata(release, cached?.releases[release.id]));
   const context = { tabId, artist: owner, snapshot: result };
   current = context;
   renderAccount(current);
   message("");
   // Public metadata is optional for listing the releases already present in Tools.
-  loadAccountDetails(context, batch);
+  loadAccountDetails(context);
 }
 
-/** @param {ExportContext} context @param {import('./bandcamp-data.js').Batch | null} batch @param {boolean} [retryFailed] */
-async function loadAccountDetails(context, batch, retryFailed = false) {
+/** @param {ExportContext} context @param {boolean} [retryFailed] */
+async function loadAccountDetails(context, retryFailed = false) {
   const isCurrent = () => current === context && !generationAttempted;
   if (!isCurrent()) return;
   detailsLoading = true;
@@ -402,22 +399,12 @@ async function loadAccountDetails(context, batch, retryFailed = false) {
     const cached = await loadMetadataCache(context.artist.origin, context.artist.id);
     let owner = cached?.artist;
     if (!owner) {
-      if (context.artist.id) {
-        try {
-          owner = await readArtistJson(context.artist.id, context.artist.origin);
-        } catch (error) {
-          logDebugError("JSON account lookup failed; trying the artist page.", error);
-        }
-      }
-      if (!owner) {
-        const html = await fetchBandcampText(context.artist.profileUrl || `${context.artist.origin}/`);
-        owner = parseArtist(html, context.artist.origin);
-      }
+      const html = await fetchBandcampText(`${context.artist.origin}/`);
+      owner = parseArtist(html, context.artist.origin);
       if (context.artist.id && owner.id !== context.artist.id) throw new Error("The artist identity changed.");
       if (!isCurrent()) return;
       await saveMetadataCache({ artist: { ...owner, profileUrl: context.artist.profileUrl }, releases: {} });
     }
-    if (batch) checkBatchOwner(batch, owner);
     if (!isCurrent()) return;
     context.artist = { ...owner, profileUrl: context.artist.profileUrl };
     if (!busy) renderAccount(context, false);
@@ -976,7 +963,7 @@ stopExport.addEventListener("click", () => {
 resumeExport.addEventListener("click", resumeSavedExport);
 newExport.addEventListener("click", startNewExport);
 retryDetails.addEventListener("click", () => {
-  if (current && !busy && !detailsLoading && !generationAttempted) loadAccountDetails(current, null, true);
+  if (current && !busy && !detailsLoading && !generationAttempted) loadAccountDetails(current, true);
 });
 download.addEventListener("click", () => {
   if (!currentRun || !exportRows.length) return;

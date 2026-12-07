@@ -37,11 +37,6 @@ export function readBatchInventory(tabId) {
   return sendCommand(tabId, "read-batches");
 }
 
-/** @param {number} tabId @returns {Promise<import('./bandcamp-data.js').Batch>} */
-export function readExistingBatch(tabId) {
-  return sendCommand(tabId, "read-batch");
-}
-
 /** @param {number} tabId @param {import('./bandcamp-data.js').BatchSummary} batch @returns {Promise<import('./bandcamp-data.js').Batch>} */
 export function readCodeBatch(tabId, batch) {
   return sendCommand(tabId, "read-batch", { groupName: batch.name, releaseUrl: batch.releaseUrl, rowIndex: batch.rowIndex });
